@@ -167,19 +167,17 @@ def check_torch_pair() -> CheckResult:
 
 
 def check_silero_loads() -> CheckResult:
-    from fusion_runtime.catalog import is_installed, load_catalog
-    from fusion_runtime.config import model_dir
-
-    if not is_installed(load_catalog()["silero-vad"], model_dir()):
-        return CheckResult(FAIL, "Silero VAD isn't downloaded", "frun models pull --vad")
+    """Silero ships inside the package (vad/silero_vad.onnx), so this only checks it runs."""
     try:
         with quiet_native_output():
-            import torch
+            import numpy as np
 
-            torch.hub.load("snakers4/silero-vad", "silero_vad", trust_repo=True, skip_validation=True, verbose=False)
+            from fusion_runtime_core.vad.silero_onnx import SileroOnnx
+
+            SileroOnnx().stream()(np.zeros(512, dtype=np.float32), 16000)
     except Exception as e:
-        return CheckResult(FAIL, f"Silero VAD is downloaded but won't load: {type(e).__name__}: {e}",
-                           "Without VAD there's no speech detection or interruptions. Run the torch check above first")
+        return CheckResult(FAIL, f"Silero VAD won't load: {type(e).__name__}: {e}",
+                           "Without VAD there's no speech detection or interruptions. Reinstall: pip install -e .")
     return CheckResult(OK, "Silero VAD loads")
 
 

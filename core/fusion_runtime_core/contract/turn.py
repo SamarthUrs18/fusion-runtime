@@ -23,8 +23,8 @@ from abc import abstractmethod
 from dataclasses import dataclass, field
 from typing import Optional, Sequence
 
-from fusion_runtime.contract.common import ModelRuntime, Request
-from fusion_runtime.contract.llm import Message
+from fusion_runtime_core.contract.common import ModelRuntime, Request
+from fusion_runtime_core.contract.llm import Message
 
 
 @dataclass(kw_only=True)

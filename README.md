@@ -431,6 +431,14 @@ for a queue worker, a test, or a batch job over recorded calls — with no serve
 [`examples/sdk_example.py`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/examples/sdk_example.py), which is runnable, and
 [the docs](https://fusion-runtime.dev/docs#python).
 
+### Just the voice engine: `fusion-runtime-core`
+
+Already have an agent or an app, and want it to talk? `pip install fusion-runtime-core` is the
+voice engine alone (voice detection, turn taking, interruptions, echo cancellation), with no torch
+and no models: numpy and onnxruntime only. It lives in this repo under
+[`core/`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/core/README.md), and
+`fusion-runtime` is built on it, so installing `fusion-runtime` gets you both.
+
 ## Documentation and contact
 
 Everything else — configuration, turn detection, languages, the server API, telemetry, limits,
@@ -445,8 +453,8 @@ GPU setup and deployment — is at **[fusion-runtime.dev/docs](https://fusion-ru
 ## Development
 
 ```bash
-uv sync --extra dev --extra talk     # or: pip install -e ".[dev,talk]"
-pytest
+uv sync --extra dev --extra talk     # or: pip install -e ./core -e ".[dev,talk]"
+pytest                               # both packages' tests (tests/ and core/tests/)
 ```
 
 CI runs the suite on Python 3.11, 3.12 and 3.13. [CONTRIBUTING.md](https://github.com/SamarthUrs18/fusion-runtime/blob/main/CONTRIBUTING.md) has the

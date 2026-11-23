@@ -64,10 +64,9 @@ def _orchestrator_with_fake_vad(model):
 async def test_vad_inference_runs_off_the_event_loop():
     threads = []
 
-    def fake_silero(tensor, sr):
-        import torch
+    def fake_silero(audio, sr):
         threads.append(threading.current_thread())
-        return torch.tensor(float(tensor.abs().mean() > 0.1))
+        return float(np.abs(audio).mean() > 0.1)
 
     orch = _orchestrator_with_fake_vad(fake_silero)
 
@@ -81,41 +80,39 @@ async def test_vad_inference_runs_off_the_event_loop():
     orch.__dict__.pop("_vad_pool").shutdown(wait=True)
 
 
-class CopyableModel:
+class SharedModel:
     loads = 0
 
     def __init__(self):
-        CopyableModel.loads += 1
-        self.state = 0
-        self.resets = 0
+        SharedModel.loads += 1
+        self.streams = []
 
-    def reset_states(self):
-        self.state = 0
-        self.resets += 1
+    def stream(self):
+        stream = object()
+        self.streams.append(stream)
+        return stream
 
 
-async def test_each_stream_gets_its_own_fresh_copy_of_one_loaded_model(monkeypatch):
+async def test_each_stream_gets_its_own_state_from_one_loaded_model(monkeypatch):
     orch = _orchestrator_with_fake_vad(None)
-    template = CopyableModel()
-    template.state = 99  # the template has been used
+    SharedModel.loads = 0
 
     async def load_template():
-        return template
+        return SharedModel()
 
     monkeypatch.setattr(orch, "_load_vad_template", load_template)
     first, second = await asyncio.gather(orch._load_vad_frame_model(), orch._load_vad_frame_model())
-    assert first is not second and first is not template and second is not template
-    assert first.state == second.state == 0, "copies must start with fresh state"
-    assert CopyableModel.loads == 1, "the model must be loaded once, not per stream"
+    assert first is not second, "two streams must never share state"
+    assert SharedModel.loads == 1, "the model must be loaded once, not per stream"
 
 
 async def test_failed_vad_load_is_reported_not_silent(monkeypatch):
-    import torch
+    from fusion_runtime_core.vad import silero_onnx
 
     def broken_load(*args, **kwargs):
-        raise OSError("dlopen: Symbol not found (torchaudio ABI mismatch)")
+        raise RuntimeError("onnxruntime: failed to load the model")
 
-    monkeypatch.setattr(torch.hub, "load", broken_load)
+    monkeypatch.setattr(silero_onnx, "SileroOnnx", broken_load)
     sink = ListSink()
     telemetry.add_sink(sink)
     try:

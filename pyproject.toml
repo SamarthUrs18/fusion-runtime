@@ -14,6 +14,9 @@ license-files = ["LICENSE", "NOTICE"]
 # "requires a different Python" instead of a resolver error deep in an install.
 requires-python = ">=3.11,<3.14"
 dependencies = [
+    # The real-time voice engine (turn taking, interruptions, echo cancellation, voice
+    # detection). Same repo (core/), released together, always the same version.
+    "fusion-runtime-core==0.1.6",
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.29.0",
     "pydantic>=2.7.0",
@@ -102,9 +105,13 @@ include = ["fusion_runtime*"]
 [tool.setuptools.package-data]
 fusion_runtime = ["catalog/*.toml", "web/*.html", "web/*.js", "cli/bench_audio/*.wav"]
 
+# Develop against the core in this repo, not a published one.
+[tool.uv.sources]
+fusion-runtime-core = { path = "core", editable = true }
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
-testpaths = ["tests"]
+testpaths = ["tests", "core/tests"]
 markers = [
     # Needs the models downloaded (`frun models pull`); skipped where they aren't, e.g. CI
     "integration: runs the real models end to end",
@@ -115,7 +122,7 @@ python_functions = ["test_*"]
 [tool.ruff]
 line-length = 100
 target-version = "py311"
-src = ["fusion_runtime"]
+src = ["fusion_runtime", "core"]
 
 [tool.ruff.lint]
 # Deliberately not selected:
@@ -143,6 +150,7 @@ ignore = [
 # True/False to assert the value rather than truthiness, and assert on bare
 # Exception where the point is that *something* fails.
 "tests/*" = ["E402", "E712", "B017", "C408"]
+"core/tests/*" = ["E402", "E712", "B017", "C408"]
 
 [tool.mypy]
 python_version = "3.11"

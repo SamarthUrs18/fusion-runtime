@@ -271,9 +271,8 @@ def _watcher_orchestrator(min_speech_ms=300):
     vad.config = type("C", (), {"threshold": 0.5})()
     vad.sample_rate = 16000
 
-    def fake_model(tensor, sr):
-        import torch
-        return torch.tensor(float(tensor.abs().mean() > 0.1))
+    def fake_model(audio, sr):
+        return float(np.abs(audio).mean() > 0.1)
 
     vad._frame_model = fake_model
     orch.vad = vad

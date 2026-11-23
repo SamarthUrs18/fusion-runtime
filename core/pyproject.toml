@@ -1,0 +1,40 @@
+[build-system]
+requires = ["setuptools>=77.0", "wheel"]  # PEP 639: SPDX `license` + `license-files`
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "fusion-runtime-core"
+# Released together with fusion-runtime, always at the same version.
+version = "0.1.6"
+description = "The voice layer for any agent: turn taking, interruptions, echo cancellation and voice detection. Bring your own brain."
+authors = [{ name = "Samarth Urs", email = "hello@fusion-runtime.dev" }]
+readme = "README.md"
+license = "Apache-2.0"
+license-files = ["LICENSE", "NOTICE"]
+requires-python = ">=3.11,<3.14"
+# Deliberately small: no torch, no scipy, no pydantic, no web server. CI installs only this
+# package and checks that it imports and passes its tests.
+dependencies = [
+    "numpy>=1.26.0",
+    "onnxruntime>=1.18.0",
+]
+
+[project.optional-dependencies]
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+
+[project.urls]
+Homepage = "https://fusion-runtime.dev"
+Documentation = "https://fusion-runtime.dev/docs"
+Repository = "https://github.com/SamarthUrs18/fusion-runtime"
+Issues = "https://github.com/SamarthUrs18/fusion-runtime/issues"
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["fusion_runtime_core*"]
+
+[tool.setuptools.package-data]
+fusion_runtime_core = ["vad/*.onnx"]
+
+[tool.pytest.ini_options]
+asyncio_mode = "auto"
+testpaths = ["tests"]

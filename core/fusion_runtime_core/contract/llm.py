@@ -3,7 +3,7 @@ from abc import abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, Optional, Sequence, Tuple
 
-from fusion_runtime.contract.common import ModelRuntime, Request
+from fusion_runtime_core.contract.common import ModelRuntime, Request
 
 
 @dataclass(frozen=True)

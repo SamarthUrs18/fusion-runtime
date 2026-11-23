@@ -31,11 +31,10 @@ def make_orchestrator(threshold: float = 0.5, sample_rate: int = 16000, min_spee
     fake_vad.config.threshold = threshold
     fake_vad.sample_rate = sample_rate
 
-    def fake_model(tensor, sr):
+    def fake_model(audio, sr):
         # Stand-in for Silero: loud (>0.1 mean abs amplitude) = speech.
-        # Avoids depending on real model weights/cache for a unit test.
-        import torch
-        return torch.tensor(float(tensor.abs().mean() > 0.1))
+        # Avoids depending on real model weights for a unit test.
+        return float(np.abs(audio).mean() > 0.1)
 
     fake_vad._frame_model = fake_model
     orch.vad = fake_vad

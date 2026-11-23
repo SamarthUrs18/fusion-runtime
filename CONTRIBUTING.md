@@ -56,17 +56,34 @@ someone does that pass. `B904` (`raise ... from e`) is off the ruff gate for the
 
 ## How the code is laid out
 
+Two packages, one repo, always released together at the same version:
+
 ```
-fusion_runtime/
+core/fusion_runtime_core/     fusion-runtime-core: the voice engine, numpy + onnxruntime only
+├── contract/     the interface every model runtime implements
+├── engine/       barge-in, streaming transcripts, speakable text, dead-audio checks
+├── vad/          Silero on onnxruntime (the model ships here), per-turn speech state
+├── turns/        turn detectors
+├── audio/        echo cancellation and resampling
+└── telemetry/    events, per-turn timelines, sinks
+
+fusion_runtime/               fusion-runtime: models, server, calls, CLI, on top of the core
 ├── cli/          frun commands, one file per command
 ├── catalog/      model catalog, install checks, downloads
-├── contract/     the interface every model runtime implements
 ├── runtimes/     one adapter per engine, not per model
-├── engine/       orchestrator, scheduler, streaming, barge-in
+├── engine/       orchestrator, scheduler
 ├── security/     keys, session tokens, limits, origins
 ├── web/          the console and the browser client
-├── vad/  turns/  telemetry/  audio/  testing/
+├── telemetry/    Prometheus metrics on the core's hub
+├── vad/  audio/  testing/  phone/
 ```
+
+Code that moved into the core keeps its old `fusion_runtime.*` import path: that path *is* the
+core module (`fusion_runtime/_core.py`), so nothing that imports or monkeypatches it breaks.
+
+**The core stays small.** Nothing in `core/` may import torch, scipy, pydantic, a web framework or
+anything from `fusion_runtime`; `core/tests/test_imports.py` fails if it does, and CI runs the core's
+tests with only the core installed.
 
 ## Rules a review will hold you to
 

@@ -206,3 +206,14 @@ class TestStreamingResampler:
 
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
+
+
+def test_resampler_filter_matches_scipy_firwin():
+    """The lowpass is designed in numpy so the canceller needs no scipy; pin it to scipy's design."""
+    firwin = pytest.importorskip("scipy.signal").firwin
+    from fusion_runtime.audio.echo_canceller import _lowpass_taps
+
+    for numtaps in (33, 96, 191):
+        for cutoff in (0.15, 0.3, 0.45):
+            expected = firwin(numtaps, cutoff, window=("kaiser", 8.6))
+            assert np.allclose(_lowpass_taps(numtaps, cutoff, 8.6), expected, rtol=0, atol=1e-12)

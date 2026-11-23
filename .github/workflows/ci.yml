@@ -50,9 +50,32 @@ jobs:
       - name: Install
         run: |
           pip install torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cpu
+          pip install -e ./core
           pip install -e ".[dev]"
 
       # Tests that need downloaded models are marked "integration" and skip
       # themselves here; everything else runs against fakes and fixtures.
       - name: Run tests
         run: pytest -q -m "not integration"
+
+  # fusion-runtime-core alone, as an app that embeds it installs it: no torch, no scipy, nothing
+  # from the full package. Its import test fails if any of those creep back in.
+  core:
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.11", "3.12", "3.13"]
+    name: core alone (python ${{ matrix.python-version }})
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+          cache: pip
+      - name: Install
+        run: pip install -e "./core[dev]"
+      - name: Run tests
+        working-directory: core
+        run: pytest -q

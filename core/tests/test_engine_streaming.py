@@ -2,9 +2,10 @@
 import asyncio
 
 import pytest
-from fusion_runtime.contract import InvalidRequest, Transcript
-from fusion_runtime.engine.streaming import raise_if_error, rolling_transcripts
-from fusion_runtime.engine.text import speakable_segments
+
+from fusion_runtime_core.contract import InvalidRequest, Transcript
+from fusion_runtime_core.engine.streaming import raise_if_error, rolling_transcripts
+from fusion_runtime_core.engine.text import speakable_segments
 
 ONE_SECOND = b"\x01\x00" * 16000
 

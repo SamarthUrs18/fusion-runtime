@@ -17,8 +17,8 @@ from typing import Any, Dict, Optional, Tuple
 
 import numpy as np
 
-# Here, not when a call connects: the first import of the resampler (scipy's filter design) took a
-# second, and on the event loop that froze audio for every call on the server (seen 24 Oct)
+# Here, not when a call connects: the first import of the resampler (it used scipy's filter design
+# then) took a second, and on the event loop that froze audio for every call on the server (seen 24 Oct)
 from fusion_runtime.audio.echo_canceller import StreamingResampler
 from fusion_runtime.phone import mulaw
 from fusion_runtime.transport import Link, Received

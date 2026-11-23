@@ -1,7 +1,6 @@
 """The voice conversation loop: audio → VAD → STT → turn detection → LLM → TTS → audio."""
 import asyncio
 import contextlib
-import copy
 import difflib
 import time
 from collections import deque
@@ -184,7 +183,7 @@ class PipelineOrchestrator:
                              self._load_turn_detector())
         self.__dict__.pop("_schedulers", None)  # size queues from the loaded runtimes' capabilities
         self.ready = True
-        # Load Silero once now, so sessions only copy it (see _load_vad_frame_model).
+        # Load Silero once now, so sessions only add their own state (see _load_vad_frame_model).
         await self._load_vad_frame_model()
         telemetry.emit("models.ready", stage="server", duration_ms=(time.perf_counter() - started) * 1000)
         degraded = self.degraded()
@@ -211,10 +210,9 @@ class PipelineOrchestrator:
         return found
 
     async def shutdown(self):
-        for name in ("_vad_pool", "_vad_copy_pool"):
-            pool = self.__dict__.pop(name, None)
-            if pool is not None:
-                pool.shutdown(wait=False, cancel_futures=True)
+        pool = self.__dict__.pop("_vad_pool", None)
+        if pool is not None:
+            pool.shutdown(wait=False, cancel_futures=True)
         self.ready = False
         for stage in ("stt", "llm", "tts", "turn_detector"):
             runtime = self.__dict__.get(stage)
@@ -403,13 +401,13 @@ class PipelineOrchestrator:
     async def _vad_probabilities(self, model, frames: List[bytes], sample_rate: int) -> List[float]:
         """Speech probability per 32 ms frame, computed off the event loop.
 
-        Silero runs ~1.5 ms per frame on CPU (50 ms on its first call), for
+        Silero runs well under a millisecond per frame on CPU, for
         every frame of every stream, twice (VAD filter and barge-in watcher).
         On the event loop that added up to stalls that froze audio input and
         interruptions for every conversation. A small dedicated pool keeps it
         from queueing behind STT, LLM and TTS work in the default executor.
         Frames of one stream go through in order, one awaited call at a time,
-        so each stream's stateful model is never used concurrently.
+        so each stream's state is never used concurrently.
         """
         pool = self.__dict__.get("_vad_pool")
         if pool is None:
@@ -417,12 +415,10 @@ class PipelineOrchestrator:
 
         def infer() -> List[float]:
             import numpy as np
-            import torch
             probs = []
-            with torch.no_grad():
-                for frame in frames:
-                    audio_np = np.frombuffer(frame, dtype=np.int16).astype(np.float32) / 32768.0
-                    probs.append(float(model(torch.from_numpy(audio_np).unsqueeze(0), sample_rate).item()))
+            for frame in frames:
+                audio_np = np.frombuffer(frame, dtype=np.int16).astype(np.float32) / 32768.0
+                probs.append(float(model(audio_np[None, :], sample_rate)))
             return probs
 
         return await asyncio.get_running_loop().run_in_executor(pool, infer)
@@ -437,20 +433,18 @@ class PipelineOrchestrator:
         on the hello.wav fixture with a 40-frame lag, the longest detected
         speech run fell from 1152 ms to 704 ms: enough to miss the
         sustained-speech bar for a real interruption. So every caller gets
-        its own instance. A model injected on `self.vad._frame_model` that
+        its own stream. A model injected on `self.vad._frame_model` that
         keeps no per-stream state (tests inject plain functions) is returned
         as-is.
+
+        The model itself is loaded once and shared: the ONNX graph takes each
+        stream's state in and hands it back, so a stream is only a few small
+        arrays and costs nothing to create (see fusion_runtime_core.vad.silero_onnx).
         """
         injected = getattr(self.vad, "_frame_model", None)
         if injected is not None and not hasattr(injected, "reset_states"):
             return injected
 
-        # Loading Silero from disk takes ~150-200 ms and holds Python's GIL for
-        # much of it, stalling the event loop 50-70 ms even from a worker
-        # thread; it used to happen twice per session. Instead it's loaded and
-        # warmed once, and each stream gets a copy with fresh state (~10 ms).
-        # Copies were verified to match a freshly loaded model exactly and to
-        # stay independent when used alternately.
         template = self.__dict__.get("_vad_template")
         if template is None:
             lock = self.__dict__.setdefault("_vad_template_lock", asyncio.Lock())
@@ -461,42 +455,18 @@ class PipelineOrchestrator:
                     if template is None:
                         return None
                     self.__dict__["_vad_template"] = template
-
-        def fresh_copy():
-            time.sleep(0)  # hand the GIL to the event loop between copies, or the next one starts first
-            model = copy.deepcopy(template)
-            model.reset_states()
-            return model
-
-        # One copy at a time, on one thread. A TorchScript copy holds Python's GIL for its whole
-        # ~5 ms, and every call makes two (VAD and the barge-in watcher): sixteen callers
-        # connecting together made 32 copies at once in the default pool and froze the event
-        # loop, everyone's audio and interruptions included, for 300-400 ms (4090 pod, 19 Nov).
-        # In a line, the loop runs between copies; the last caller starts ~0.2 s later instead.
-        pool = self.__dict__.get("_vad_copy_pool")
-        if pool is None:
-            pool = self.__dict__["_vad_copy_pool"] = ThreadPoolExecutor(
-                max_workers=1, thread_name_prefix="fusion-vad-copy")
-        return await asyncio.get_running_loop().run_in_executor(pool, fresh_copy)
+        return template.stream()
 
     async def _load_vad_template(self):
         def load():
-            import torch
+            import numpy as np
 
-            from fusion_runtime.catalog.entries import use_model_dir_for_torch_hub
+            from fusion_runtime_core.vad.silero_onnx import SileroOnnx
 
-            use_model_dir_for_torch_hub('snakers4/silero-vad')  # keep it beside the other models
-            model, _ = torch.hub.load(
-                repo_or_dir='snakers4/silero-vad',
-                model='silero_vad',
-                force_reload=False,
-                trust_repo=True,
-                verbose=False,
-            )
-            with torch.no_grad():  # the first calls are slow; pay for them once, here
-                for _ in range(3):
-                    model(torch.zeros(1, 512), 16000)
-            model.reset_states()
+            model = SileroOnnx()
+            warm = model.stream()
+            for _ in range(3):  # the first calls are slow; pay for them once, here
+                warm(np.zeros((1, 512), dtype=np.float32), 16000)
             return model
 
         t0 = time.perf_counter()

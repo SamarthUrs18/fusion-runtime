@@ -3,7 +3,7 @@ from abc import abstractmethod
 from dataclasses import dataclass, field
 from typing import List, Optional, Sequence, Union
 
-from fusion_runtime.contract.common import AdapterError, ModelRuntime, Request
+from fusion_runtime_core.contract.common import AdapterError, ModelRuntime, Request
 
 PCM16_BYTES_PER_SAMPLE = 2
 

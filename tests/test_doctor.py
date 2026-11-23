@@ -109,10 +109,20 @@ def test_missing_production_models_only_matter_with_a_gpu(monkeypatch, tmp_path)
     assert prod.status == WARN and prod.fix == "frun models pull --config production"
 
 
-def test_silero_not_downloaded(monkeypatch, tmp_path):
-    _no_models(monkeypatch, tmp_path)
+def test_silero_needs_no_download(monkeypatch, tmp_path):
+    _no_models(monkeypatch, tmp_path)  # it ships inside the package
+    assert _checks.check_silero_loads().status == OK
+
+
+def test_silero_that_will_not_load_fails(monkeypatch):
+    from fusion_runtime_core.vad import silero_onnx
+
+    def broken(*args, **kwargs):
+        raise RuntimeError("bad model file")
+
+    monkeypatch.setattr(silero_onnx, "SileroOnnx", broken)
     result = _checks.check_silero_loads()
-    assert result.status == FAIL and result.fix == "frun models pull --vad"
+    assert result.status == FAIL and "bad model file" in result.message
 
 
 def test_missing_audio_extra_is_a_warning(monkeypatch):

@@ -52,6 +52,8 @@ htmlcov/
 /docker/hf/
 *.gguf
 *.onnx
+# ...except the voice detector, which ships inside fusion-runtime-core
+!core/fusion_runtime_core/vad/silero_vad.onnx
 *.bin
 
 # Logs
