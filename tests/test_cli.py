@@ -109,7 +109,6 @@ from fusion_runtime.catalog import download as download_mod
 
 def _empty_model_env(tmp_path, monkeypatch):
     monkeypatch.setenv("FUSION_MODEL_DIR", str(tmp_path / "models"))
-    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "torch"))
 
 
 def _record_pulls(monkeypatch, fail=None):
@@ -139,7 +138,16 @@ def test_models_pull_defaults_to_development_profile(tmp_path, monkeypatch):
     pulled = _record_pulls(monkeypatch)
     result = runner.invoke(app, ["models", "pull"])
     assert result.exit_code == 0, result.output
-    assert pulled == ["whisper-tiny.en", "qwen2.5-0.5b-q4", "kokoro-v1.0", "silero-vad"]
+    assert pulled == ["whisper-tiny.en", "qwen2.5-0.5b-q4", "kokoro-v1.0"]
+
+
+def test_models_pull_vad_has_nothing_to_download(tmp_path, monkeypatch):
+    """Silero ships inside fusion-runtime-core; --vad still works, for old scripts, and fetches nothing."""
+    _empty_model_env(tmp_path, monkeypatch)
+    pulled = _record_pulls(monkeypatch)
+    result = runner.invoke(app, ["models", "pull", "--vad"])
+    assert result.exit_code == 0, result.output
+    assert pulled == [] and "nothing to download" in result.output
 
 
 def test_models_pull_stage_flag_uses_chosen_profile(tmp_path, monkeypatch):

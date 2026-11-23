@@ -1,5 +1,5 @@
 """Model catalog: pinned entries, profile mapping, installed checks and downloads.
-No network: Hugging Face and torch hub calls are replaced with fakes."""
+No network: Hugging Face calls are replaced with fakes."""
 import huggingface_hub
 import numpy as np
 import pytest
@@ -32,11 +32,11 @@ def test_catalog_entries_are_pinned_and_complete():
 def test_every_profile_model_exists_in_catalog():
     # Guards against config pointing at a file nothing downloads (the old 7B bug)
     assert [e.id for e in entries_for_profile(DEVELOPMENT_CONFIG)] == [
-        "whisper-tiny.en", "qwen2.5-0.5b-q4", "kokoro-v1.0", "silero-vad"]
+        "whisper-tiny.en", "qwen2.5-0.5b-q4", "kokoro-v1.0"]
     # Production takes whisper-small; development stays on tiny.en, where a laptop
     # CPU makes the difference seconds rather than the ~30 ms it costs on a GPU.
     assert [e.id for e in entries_for_profile(PRODUCTION_CONFIG)] == [
-        "whisper-small", "qwen2.5-7b-q4", "kokoro-v1.0", "silero-vad"]
+        "whisper-small", "qwen2.5-7b-q4", "kokoro-v1.0"]
 
 
 def test_hybrid_profile_downloads_no_llm():
@@ -83,14 +83,6 @@ def test_installed_requires_built_file(tmp_path):
     _write(tmp_path / "llm" / "a.gguf", 10)
     assert not is_installed(entry, tmp_path)
     _write(tmp_path / "llm" / "voices-v1.0.bin", 1)
-    assert is_installed(entry, tmp_path)
-
-
-def test_torch_hub_entry_checks_hub_cache(tmp_path, monkeypatch):
-    monkeypatch.setenv("TORCH_HOME", str(tmp_path))
-    entry = load_catalog()["silero-vad"]
-    assert not is_installed(entry, tmp_path)
-    _write(tmp_path / "hub" / "snakers4_silero-vad_master" / "hubconf.py", 1)
     assert is_installed(entry, tmp_path)
 
 
@@ -153,55 +145,3 @@ def test_disk_space_check(tmp_path, monkeypatch):
     download.check_disk_space(100_000_000, tmp_path / "not" / "created" / "yet")
     with pytest.raises(download.NotEnoughDiskSpace, match="FUSION_MODEL_DIR"):
         download.check_disk_space(4_700_000_000, tmp_path)
-
-
-# ---- where the voice detector lives ----------------------------------------------
-
-def test_the_detector_sits_with_the_other_models(tmp_path, monkeypatch):
-    """One directory holds everything a server needs, so a deployment is one volume."""
-    from fusion_runtime.catalog.entries import torch_hub_dir
-
-    monkeypatch.delenv("TORCH_HOME", raising=False)
-    monkeypatch.setenv("FUSION_MODEL_DIR", str(tmp_path / "models"))
-    assert torch_hub_dir() == tmp_path / "models" / "torch-hub"
-
-
-def test_torch_home_still_wins(tmp_path, monkeypatch):
-    from fusion_runtime.catalog.entries import torch_hub_dir
-
-    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "elsewhere"))
-    assert torch_hub_dir() == tmp_path / "elsewhere" / "hub"
-
-
-def test_a_checkout_already_on_the_machine_is_adopted_not_refetched(tmp_path, monkeypatch):
-    """A machine that can reach the internet but not GitHub's download host would
-    otherwise lose a detector it already had."""
-    from fusion_runtime.catalog import entries
-
-    legacy = tmp_path / "cache" / "torch" / "hub"
-    (legacy / "snakers4_silero-vad_master").mkdir(parents=True)
-    (legacy / "snakers4_silero-vad_master" / "hubconf.py").write_text("# the checkout\n")
-    (legacy / "trusted_list").write_text("snakers4\n")
-    monkeypatch.setattr(entries, "legacy_torch_hub_dir", lambda: legacy)
-
-    destination = tmp_path / "models" / "torch-hub"
-    entries._adopt_existing_checkout("snakers4/silero-vad", destination)
-
-    assert (destination / "snakers4_silero-vad_master" / "hubconf.py").is_file()
-    assert (destination / "trusted_list").is_file()
-
-
-def test_adoption_never_overwrites_what_is_there(tmp_path, monkeypatch):
-    from fusion_runtime.catalog import entries
-
-    legacy = tmp_path / "cache" / "torch" / "hub"
-    (legacy / "snakers4_silero-vad_master").mkdir(parents=True)
-    (legacy / "snakers4_silero-vad_master" / "hubconf.py").write_text("# old\n")
-    monkeypatch.setattr(entries, "legacy_torch_hub_dir", lambda: legacy)
-
-    destination = tmp_path / "models" / "torch-hub"
-    (destination / "snakers4_silero-vad_master").mkdir(parents=True)
-    (destination / "snakers4_silero-vad_master" / "hubconf.py").write_text("# current\n")
-    entries._adopt_existing_checkout("snakers4/silero-vad", destination)
-
-    assert (destination / "snakers4_silero-vad_master" / "hubconf.py").read_text() == "# current\n"

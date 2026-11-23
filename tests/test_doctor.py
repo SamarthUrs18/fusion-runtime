@@ -1,7 +1,5 @@
 """`frun doctor`: checks report problems with a fix, and never crash."""
 import builtins
-import sys
-import types
 
 import pytest
 from fusion_runtime.cli import _checks
@@ -10,20 +8,6 @@ from fusion_runtime.cli.app import app
 from typer.testing import CliRunner
 
 runner = CliRunner()
-
-
-def test_versions_match_ignores_build_tags():
-    assert _checks.versions_match("2.9.1+cpu", "2.9.1")
-    assert not _checks.versions_match("2.9.1", "2.11.0")
-
-
-def test_mismatched_torch_pair_fails_with_fix(monkeypatch):
-    monkeypatch.setitem(sys.modules, "torch", types.SimpleNamespace(__version__="2.9.1"))
-    monkeypatch.setitem(sys.modules, "torchaudio", types.SimpleNamespace(__version__="2.11.0"))
-    result = _checks.check_torch_pair()
-    assert result.status == FAIL
-    assert "don't match" in result.message
-    assert "torchaudio==2.9.1" in result.fix
 
 
 def test_a_crashing_check_is_reported_not_raised():
@@ -81,7 +65,6 @@ def test_busy_port_is_a_warning(monkeypatch):
 
 def _no_models(monkeypatch, tmp_path):
     monkeypatch.setenv("FUSION_MODEL_DIR", str(tmp_path / "models"))
-    monkeypatch.setenv("TORCH_HOME", str(tmp_path / "torch"))
 
 
 def test_missing_development_models_fail(monkeypatch, tmp_path):

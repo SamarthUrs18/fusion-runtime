@@ -85,11 +85,6 @@ def quiet_native_output() -> Iterator[None]:
         os.close(devnull)
 
 
-def versions_match(a: str, b: str) -> bool:
-    """torch and torchaudio must be the same release; ignore build tags like +cpu."""
-    return a.split("+")[0] == b.split("+")[0]
-
-
 def _gb(num_bytes: float) -> str:
     return f"{num_bytes / 1e9:.1f} GB"
 
@@ -147,27 +142,8 @@ def check_port() -> CheckResult:
 
 # ---- Libraries -----------------------------------------------------------------
 
-def check_torch_pair() -> CheckResult:
-    try:
-        with quiet_native_output():
-            import torch
-            import torchaudio
-    except ImportError as e:
-        return CheckResult(FAIL, f"torch/torchaudio not importable: {e}", "pip install -e .")
-    except OSError as e:  # torchaudio's compiled extension doesn't match torch
-        return CheckResult(FAIL, f"torchaudio won't load against this torch: {e}",
-                           "Reinstall both at the same version: pip install torch==2.9.1 torchaudio==2.9.1")
-    if not versions_match(torch.__version__, torchaudio.__version__):
-        return CheckResult(
-            FAIL, f"torch {torch.__version__} and torchaudio {torchaudio.__version__} don't match",
-            f"Silero VAD fails silently like this. Fix: pip install torch=={torch.__version__.split('+')[0]} "
-            f"torchaudio=={torch.__version__.split('+')[0]}",
-        )
-    return CheckResult(OK, f"torch {torch.__version__} and torchaudio {torchaudio.__version__} match")
-
-
 def check_silero_loads() -> CheckResult:
-    """Silero ships inside the package (vad/silero_vad.onnx), so this only checks it runs."""
+    """Silero ships inside fusion-runtime-core (no download), so this only checks it runs."""
     try:
         with quiet_native_output():
             import numpy as np
@@ -177,7 +153,8 @@ def check_silero_loads() -> CheckResult:
             SileroOnnx().stream()(np.zeros(512, dtype=np.float32), 16000)
     except Exception as e:
         return CheckResult(FAIL, f"Silero VAD won't load: {type(e).__name__}: {e}",
-                           "Without VAD there's no speech detection or interruptions. Reinstall: pip install -e .")
+                           "Without VAD there's no speech detection or interruptions. Reinstall the core: "
+                           "pip install --force-reinstall fusion-runtime-core")
     return CheckResult(OK, "Silero VAD loads")
 
 
@@ -376,7 +353,7 @@ def check_audio() -> List[CheckResult]:
 
 SECTIONS: List[tuple] = [
     ("System", [check_python, check_machine, check_disk, check_port]),
-    ("Libraries", [check_torch_pair, check_silero_loads, check_engines]),
+    ("Libraries", [check_silero_loads, check_engines]),
     ("Acceleration", [check_acceleration]),
     ("Models", [check_models]),
     ("LLM endpoint", [check_llm_endpoint]),

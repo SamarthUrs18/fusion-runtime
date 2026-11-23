@@ -174,7 +174,7 @@ def provider_warnings(asked: List[str], got: List[str], builds: List[str],
     if wanted_gpu and not any(p in got for p in wanted_gpu):
         warnings.append((
             f"text-to-speech is running on the CPU: {wanted_gpu[0]} didn't load",
-            "onnxruntime-gpu 1.30+ needs CUDA 13 while torch uses CUDA 12; see "
+            "onnxruntime-gpu 1.30+ needs CUDA 13 while fusion's CUDA libraries are CUDA 12; see "
             "https://fusion-runtime.dev/docs#gpu"))
     elif GPU_BUILD in builds and not wanted_gpu and not cpu_on_purpose:
         warnings.append((

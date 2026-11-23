@@ -28,9 +28,10 @@ frun models pull                     # ~0.9 GB, needed for the integration tests
 pytest
 ```
 
-`uv.lock` is committed on purpose. torch and torchaudio have to match exactly; when they drifted
-apart, voice activity detection broke *silently* and stayed broken for days before anyone noticed.
-If you change a dependency, commit the regenerated lock file with it.
+`uv.lock` is committed on purpose: everyone tests against the same versions. (When two
+libraries that had to match exactly drifted apart, voice activity detection broke *silently* and
+stayed broken for days before anyone noticed.) If you change a dependency, commit the regenerated
+lock file with it.
 
 ## Tests
 

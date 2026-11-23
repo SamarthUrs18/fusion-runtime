@@ -35,15 +35,6 @@ dependencies = [
     # TTS wrapper. KokoroTTS reaches into its internals (tokenizer, session,
     # voices), so stay on the minor version it was tested with.
     "kokoro-onnx>=0.6.1,<0.7",
-    # torch/torchaudio MUST stay on the same version — torchaudio's
-    # compiled extension is ABI-locked to a specific torch release, and an
-    # unconstrained ">=" on both let pip resolve them independently on a
-    # fresh install, drifting apart (torch 2.9.1 + torchaudio 2.11.0 in
-    # practice) and silently breaking Silero VAD load with an
-    # `OSError: ... Symbol not found` that's easy to miss since it's
-    # caught and treated as "VAD unavailable" rather than crashing loudly.
-    "torch==2.9.1",
-    "torchaudio==2.9.1",
     "huggingface-hub>=0.23.0",
     # CLI (`frun`)
     "typer>=0.12",
@@ -57,19 +48,29 @@ frun = "fusion_runtime.cli:main"
 fusion-runtime = "fusion_runtime.cli:main"
 
 [project.optional-dependencies]
-# GPU builds of torch and llama-cpp-python don't come from PyPI: they live on
-# NVIDIA-specific indexes, which an extra can't point at. So this extra holds
-# only what PyPI can give, and the README has the two index commands for the
-# rest. ("torch[cuda]" and "llama-cpp-python[cuda]" were listed here and quietly
-# installed CPU builds, since those extras don't exist.)
+# A GPU build of llama-cpp-python doesn't come from PyPI: it lives on its own
+# index, which an extra can't point at. So this extra holds only what PyPI can
+# give, and the README has the index command for the rest.
+# ("llama-cpp-python[cuda]" was listed here and quietly installed a CPU build,
+# since that extra doesn't exist.)
 cuda = [
     # Capped below 1.30: from there onnxruntime-gpu is built against CUDA 13,
-    # while torch pins CUDA 12.8. Installed together, the CUDA provider fails to
-    # load ("libcublas.so.13: cannot open shared object file") and onnxruntime
-    # falls back to the CPU *silently* — text-to-speech then takes seconds
-    # instead of milliseconds on a machine with a GPU sitting idle.
+    # while the libraries below are CUDA 12.8. Installed together, the CUDA
+    # provider fails to load ("libcublas.so.13: cannot open shared object file")
+    # and onnxruntime falls back to the CPU *silently* — text-to-speech then
+    # takes seconds instead of milliseconds on a machine with a GPU sitting idle.
     # Newer CUDA 12 builds exist on Microsoft's own feed, see the README.
     "onnxruntime-gpu>=1.18.0,<1.30",
+    # The CUDA 12.8 libraries Whisper (CTranslate2: cuBLAS, cuDNN) and Kokoro
+    # (onnxruntime: also cuFFT, cuRAND) load. torch used to bring these; these
+    # are the exact versions torch 2.9.1 installed, the set every GPU number so
+    # far was measured on. Linux x86 only: that's where NVIDIA publishes them.
+    "nvidia-cuda-runtime-cu12==12.8.90; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cublas-cu12==12.8.4.1; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cudnn-cu12==9.10.2.21; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-cufft-cu12==11.3.3.83; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-curand-cu12==10.3.9.90; sys_platform == 'linux' and platform_machine == 'x86_64'",
+    "nvidia-nvjitlink-cu12==12.8.93; sys_platform == 'linux' and platform_machine == 'x86_64'",
 ]
 dev = [
     "pytest>=8.0.0",

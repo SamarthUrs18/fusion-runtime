@@ -5,7 +5,7 @@ import shutil
 from pathlib import Path
 from typing import Callable, Optional
 
-from fusion_runtime.catalog.entries import ModelEntry, format_size, is_installed, missing_files
+from fusion_runtime.catalog.entries import ModelEntry, format_size, missing_files
 
 HF_PREFIX = "hf:"
 HF_TOKEN_ENV = "HF_TOKEN"  # for gated or private models; never stored in config
@@ -39,8 +39,6 @@ class NotEnoughDiskSpace(DownloadError):
 
 
 def bytes_to_download(entry: ModelEntry, root: Path, force: bool = False) -> int:
-    if entry.source == "torch_hub":
-        return 0 if (is_installed(entry, root) and not force) else entry.size
     names = entry.files if force else missing_files(entry, root)
     return sum(entry.files[n] for n in names)
 
@@ -62,8 +60,6 @@ def pull(entry: ModelEntry, root: Path, force: bool = False, log: Callable[[str]
     try:
         if entry.source == "huggingface":
             _pull_huggingface(entry, root, force, log)
-        elif entry.source == "torch_hub":
-            _pull_torch_hub(entry, force)
         else:
             raise DownloadError(f"{entry.id}: unknown source {entry.source!r} in the catalog")
     except DownloadError:
@@ -301,11 +297,3 @@ def hf_expected_bytes(repo: str, revision: Optional[str] = None, token: Optional
             raise
         return None  # offline, or the hub changed: let the download itself report problems
 
-
-def _pull_torch_hub(entry: ModelEntry, force: bool) -> None:
-    import torch
-
-    from fusion_runtime.catalog.entries import use_model_dir_for_torch_hub
-
-    use_model_dir_for_torch_hub(entry.repo)
-    torch.hub.load(entry.repo, "silero_vad", force_reload=force, trust_repo=True, verbose=False)

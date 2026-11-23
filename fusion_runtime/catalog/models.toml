@@ -4,11 +4,11 @@
 # identical files. Paths are relative to the model directory
 # (fusion_runtime.config.model_dir). File sizes are checked after download.
 #
-#   stage     stt | llm | tts | vad
+#   stage     stt | llm | tts   (the voice detector ships inside fusion-runtime-core)
 #   path      what the config profiles point at (see fusion_runtime/config.py)
 #   files     file name in the repo -> size in bytes, saved under local_dir
-#   runtime   the engine that runs it (llama_cpp | ctranslate2 | onnx | torch_hub)
-#   family    pre/post-processing the file format doesn't describe (whisper, kokoro, silero)
+#   runtime   the engine that runs it (llama_cpp | ctranslate2 | onnx)
+#   family    pre/post-processing the file format doesn't describe (whisper, kokoro)
 #   languages what it understands or speaks; omitted = many / detected from the file
 #   voices    TTS voices included
 
@@ -79,13 +79,3 @@ path = "tts/onnx/model.onnx"
 # kokoro-onnx wants every voice in one file; built from voices/*.bin after download
 builds = "voices-v1.0.bin"
 files = { "onnx/model.onnx" = 325532232, "voices/af_heart.bin" = 522240, "voices/af_bella.bin" = 522240, "voices/am_michael.bin" = 522240, "voices/bf_emma.bin" = 522240, "voices/bm_lewis.bin" = 522240 }
-
-["silero-vad"]
-stage = "vad"
-runtime = "torch_hub"
-family = "silero"
-description = "Silero voice activity detection"
-license = "MIT"
-source = "torch_hub"
-repo = "snakers4/silero-vad"
-size = 2300000

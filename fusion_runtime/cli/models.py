@@ -53,7 +53,7 @@ def pull(
     whisper: bool = typer.Option(False, "--whisper", help="Only the profile's speech-to-text model."),
     llm: bool = typer.Option(False, "--llm", help="Only the profile's LLM."),
     kokoro: bool = typer.Option(False, "--kokoro", help="Only the profile's text-to-speech model."),
-    vad: bool = typer.Option(False, "--vad", help="Only the voice activity detector."),
+    vad: bool = typer.Option(False, "--vad", help="Nothing to download: the voice activity detector ships with fusion-runtime-core."),
     force: bool = typer.Option(False, "--force", help="Download again even if already installed."),
 ) -> None:
     """Download models into the model directory."""
@@ -138,8 +138,12 @@ def pull(
         typer.echo(f"✓ {ref} {'ready' if fetched else 'already downloaded'} for vLLM / SGLang")
     if engine_refs and not ids and not agent_files and not any((whisper, llm, kokoro, vad)):
         return
+    if vad:
+        typer.echo("✓ Silero VAD ships inside fusion-runtime-core: nothing to download")
+        if not any((whisper, llm, kokoro)) and not ids:
+            return
 
-    stages = {s for s, on in (("stt", whisper), ("llm", llm), ("tts", kokoro), ("vad", vad)) if on}
+    stages = {s for s, on in (("stt", whisper), ("llm", llm), ("tts", kokoro)) if on}
     if stages or not ids:
         profile_entries = entries_for_profile(wanted or profile_config(config), catalog)
         chosen += [e for e in profile_entries if not stages or e.stage in stages]
