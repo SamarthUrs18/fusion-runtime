@@ -15,8 +15,8 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export FUSION_MODEL_DIR="${FUSION_MODEL_DIR:-/workspace/models}"
-# torch ships its own CUDA libraries; the image's toolkit shadows them and the
-# symbols stop matching. These must come first or VAD fails three layers away.
+# fusion's CUDA libraries come from PyPI (the `cuda` extra); the image's toolkit
+# shadows them and the symbols stop matching. These must come first.
 export LD_LIBRARY_PATH="$(python -c "import site,glob,os; p=site.getsitepackages()[0]; print(':'.join(sorted(glob.glob(os.path.join(p,'nvidia','*','lib')))))"):${LD_LIBRARY_PATH:-}"
 
 RESULTS="sweep-results.txt"
@@ -28,11 +28,6 @@ echo "== environment =="
 nvidia-smi --query-gpu=name,memory.total,driver_version --format=csv,noheader
 python - <<'PY'
 import sys
-import torch
-if not torch.cuda.is_available():
-    sys.exit("torch cannot see the GPU — check LD_LIBRARY_PATH")
-print(f"torch {torch.__version__} on {torch.cuda.get_device_name(0)}")
-
 import onnxruntime
 if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
     sys.exit("onnxruntime has no CUDA provider — TTS would run on the CPU and the "

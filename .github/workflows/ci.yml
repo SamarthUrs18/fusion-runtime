@@ -10,7 +10,7 @@ on:
   workflow_dispatch:
 
 jobs:
-  # Fast and independent of the matrix: one Python, no compiled wheels, no torch.
+  # Fast and independent of the matrix: one Python, no compiled wheels.
   # mypy is deliberately not here — it reports 82 errors today, almost all of them
   # Optional narrowing, and gating on it means fixing those first. It stays a local
   # tool until someone does that pass.
@@ -32,7 +32,7 @@ jobs:
       fail-fast: false
       # pyproject says >=3.11, so every version that allows is tested. Most
       # breakage here isn't our code: it's a compiled wheel (ctranslate2,
-      # llama-cpp-python, onnxruntime, torch) not published yet for a new
+      # llama-cpp-python, onnxruntime) not published yet for a new
       # Python, which a user hits as a compiler error on install.
       matrix:
         python-version: ["3.11", "3.12", "3.13"]
@@ -45,11 +45,10 @@ jobs:
           python-version: ${{ matrix.python-version }}
           cache: pip
 
-      # Torch on PyPI bundles CUDA on Linux — several gigabytes of nvidia-* wheels
-      # that filled the runner's disk and that CPU tests never touch.
+      # The core from this repo first: fusion-runtime pins it at its own version,
+      # which isn't on PyPI until the release.
       - name: Install
         run: |
-          pip install torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cpu
           pip install -e ./core
           pip install -e ".[dev]"
 

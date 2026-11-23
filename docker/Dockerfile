@@ -13,7 +13,7 @@
 # hand-written list, which is how the previous version of this file silently fell
 # behind the package.
 #
-# Built for linux/amd64: GPU builds of torch and llama.cpp are published for that
+# Built for linux/amd64: NVIDIA's CUDA libraries are published for that
 # platform only. On an arm64 machine use Dockerfile.cpu, or let CI build this one.
 
 ARG CUDA_VERSION=12.8.1
@@ -35,15 +35,10 @@ RUN python${PYTHON_VERSION} -m venv /opt/venv
 ENV PATH="/opt/venv/bin:$PATH"
 RUN pip install --upgrade pip setuptools wheel
 
-# torch comes from PyPI: its Linux wheels already carry CUDA and bundle the
-# nvidia-* libraries. The cu124 index is not a "GPU version" of them — it is an
-# older CUDA line that stops at torch 2.6, which is why pinning 2.9.1 against it
-# failed. onnxruntime is the one that genuinely needs a different package name.
+# The CUDA libraries Whisper and Kokoro load (cuBLAS, cuDNN, ...) come from PyPI
+# through fusion's `cuda` extra, installed with the package below. onnxruntime is
+# the one that genuinely needs a different package name.
 #
-# llama-cpp-python is the opposite case: PyPI ships source only, and a plain
-# install builds it without CUDA. Prebuilt CUDA wheels are tried first, and
-# failing that it is compiled here, where nvcc exists.
-RUN pip install torch==2.9.1 torchaudio==2.9.1
 # llama-cpp-python: PyPI ships source only, so it is compiled here either way.
 #
 # By default it is built for the CPU. On a GPU the LLM belongs on vLLM or SGLang
@@ -67,7 +62,7 @@ RUN if [ "$LLAMA_CUDA" = "1" ]; then \
         CMAKE_ARGS="-DGGML_CUDA=off -DGGML_NATIVE=OFF" pip install --no-cache-dir llama-cpp-python; \
     fi
 # From the CUDA 12 feed: PyPI's current onnxruntime-gpu is built for CUDA 13 and
-# cannot load beside torch's 12.8, so it quietly runs on the CPU instead.
+# cannot load beside the CUDA 12.8 libraries, so it quietly runs on the CPU instead.
 RUN pip install onnxruntime-gpu \
     --index-url https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/
 
@@ -79,8 +74,11 @@ RUN pip install onnxruntime-gpu \
 # cancelled it. LICENSE and NOTICE go in the package (Apache-2.0 asks for NOTICE).
 WORKDIR /src
 COPY pyproject.toml README.md LICENSE NOTICE ./
+COPY core/ ./core/
 COPY fusion_runtime/ ./fusion_runtime/
-RUN pip install .
+# The core from this checkout first: fusion-runtime pins it at the same version, and the
+# image is built on the release tag, before that version is on PyPI.
+RUN pip install ./core && pip install ".[cuda]"
 # fusion's package asks for `onnxruntime`, and pip installs the CPU build of it beside
 # onnxruntime-gpu: both own the same module, the CPU one lands last, and Kokoro runs
 # on the CPU without a word (pod test, 25 September). Take it out, put the GPU build
@@ -93,15 +91,14 @@ RUN pip uninstall -y onnxruntime \
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu22.04 AS runtime
 ARG PYTHON_VERSION
 
-# torch ships its own CUDA libraries and expects them first. With the image's
-# toolkit ahead of them, whichever library loads first wins: Whisper pulls in the
-# container's older libcudart, torch then imports against it and dies on a
-# missing symbol — taking voice detection down with it, so turns end on a timer
-# and interruptions stop working. Found on the first GPU deployment.
+# The CUDA libraries from PyPI (the `cuda` extra) go first. With the image's
+# toolkit ahead of them, whichever library loads first wins, and a mix of the
+# container's older libcudart and the newer cuBLAS/cuDNN dies on a missing
+# symbol (found on the first GPU deployment, back when torch brought these).
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
     PATH="/opt/venv/bin:$PATH" \
-    LD_LIBRARY_PATH="/opt/venv/lib/python3.11/site-packages/nvidia/cuda_runtime/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cublas/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cudnn/lib:/opt/venv/lib/python3.11/site-packages/nvidia/nccl/lib:${LD_LIBRARY_PATH}" \
+    LD_LIBRARY_PATH="/opt/venv/lib/python3.11/site-packages/nvidia/cuda_runtime/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cublas/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cudnn/lib:/opt/venv/lib/python3.11/site-packages/nvidia/cufft/lib:/opt/venv/lib/python3.11/site-packages/nvidia/curand/lib:/opt/venv/lib/python3.11/site-packages/nvidia/nvjitlink/lib:${LD_LIBRARY_PATH}" \
     FUSION_MODEL_DIR=/models \
     FUSION_AGENT=/app/agent.py \
     FUSION_IMAGE=gpu \

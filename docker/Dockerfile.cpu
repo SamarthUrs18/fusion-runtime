@@ -27,11 +27,12 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
 WORKDIR /app
 # NOTICE ships with the package (Apache-2.0)
 COPY pyproject.toml README.md LICENSE NOTICE ./
+COPY core/ ./core/
 COPY fusion_runtime/ ./fusion_runtime/
-# torch from PyTorch's CPU index: PyPI's x86 wheel bundles ~2.5 GB of NVIDIA libraries this
-# image never uses. 2.9.1+cpu satisfies fusion's torch==2.9.1, so pip install . keeps it.
+# The core from this checkout first: fusion-runtime pins it at the same version, which
+# isn't on PyPI until the release.
 RUN pip install --upgrade pip \
-    && pip install torch==2.9.1 torchaudio==2.9.1 --index-url https://download.pytorch.org/whl/cpu \
+    && pip install ./core \
     && pip install .
 
 USER fusion

@@ -28,7 +28,7 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      # A CUDA base and torch together are larger than a runner's free disk. The
+      # The CUDA development image and the build are larger than a runner's free disk. The
       # pre-installed toolchains here are worth about 20 GB and nothing uses them.
       - name: Make room
         run: |
@@ -53,7 +53,7 @@ jobs:
             type=raw,value=latest,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
             type=raw,value=gpu,enable=${{ startsWith(github.ref, 'refs/tags/v') }}
 
-      # linux/amd64 only: the CUDA builds of torch are published for that platform,
+      # linux/amd64 only: NVIDIA's CUDA libraries are published for that platform,
       # and rented GPUs are x86 anyway.
       - uses: docker/build-push-action@v6
         with:
@@ -65,7 +65,7 @@ jobs:
           labels: ${{ steps.meta.outputs.labels }}
           cache-from: type=gha,scope=gpu
           # min: cache the final image's layers only. max also saved the builder stage
-          # (the CUDA development image, torch, compilers: 10+ GB).
+          # (the CUDA development image, compilers: 10+ GB).
           cache-to: type=gha,mode=min,scope=gpu
 
       # The runner has no GPU, so this checks only that the image starts and the

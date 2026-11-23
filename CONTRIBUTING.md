@@ -23,7 +23,7 @@ catch that before you write it than in review.
 ## Setup
 
 ```bash
-uv sync --extra dev --extra talk     # or: pip install -e ".[dev,talk]"
+uv sync --extra dev --extra talk     # or: pip install -e ./core -e ".[dev,talk]"
 frun models pull                     # ~0.9 GB, needed for the integration tests
 pytest
 ```
@@ -133,6 +133,19 @@ that was silently wrong, say how you noticed, because the next person will hit i
 
 Tests for behaviour you changed, and run the integration suite locally if you touched a runtime,
 the engine, or the audio path.
+
+## Releasing
+
+Two packages leave this repo, always at one version: `fusion-runtime-core` (from `core/`) and
+`fusion-runtime`. The full package pins the core exactly, so:
+
+1. Bump `version` in both `pyproject.toml` and `core/pyproject.toml`, and the
+   `fusion-runtime-core==` pin. `tests/test_versions.py` fails until all three agree.
+2. `make release-build` builds both into `dist/` and checks them.
+3. `make release-upload` uploads the **core first**, then `fusion-runtime`. In the other order,
+   `pip install fusion-runtime` fails for anyone who installs in between.
+4. Tag `vX.Y.Z` and push the tag. The Docker image builds from the checkout, core included, so it
+   doesn't wait for PyPI.
 
 ## Security
 

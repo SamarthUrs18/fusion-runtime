@@ -66,9 +66,10 @@ driver_cuda="$(nvidia-smi | grep -o 'CUDA Version: [0-9.]*' | grep -o '[0-9.]*$'
 [[ -n "$driver_cuda" ]] || fail "nvidia-smi didn't report a CUDA version; is the GPU visible? (nvidia-smi)"
 cuda_major="${driver_cuda%%.*}"; cuda_minor="${driver_cuda#*.}"; cuda_minor="${cuda_minor%%.*}"
 echo "GPU driver supports CUDA $driver_cuda"
-# torch 2.8+ is built for CUDA 12.8; an older driver can't run it ("CUDA unknown error").
+# fusion's CUDA libraries (the `cuda` extra) are CUDA 12.8; an older driver can't run them
+# ("CUDA unknown error").
 if (( cuda_major < 12 || (cuda_major == 12 && cuda_minor < 8) )); then
-  fail "this machine's driver only supports CUDA $driver_cuda; torch needs 12.8 or newer.
+  fail "this machine's driver only supports CUDA $driver_cuda; fusion needs 12.8 or newer.
   Pick another machine (Runpod: Filter -> CUDA version 12.8+)."
 fi
 if [[ "$ENGINE" == vllm && "$VLLM_PACKAGE" == vllm && "$cuda_major" -lt 13 && ! -x "$ENGINE_ENV/bin/vllm" ]]; then
@@ -122,7 +123,10 @@ if command -v frun >/dev/null 2>&1; then
 else
   echo "not installed (the container disk was reset); installing"
   python -m pip install -q --upgrade pip
-  python -m pip install -q --no-cache-dir -e .
+  # The core from this checkout first: fusion-runtime pins it at the same version, which
+  # isn't on PyPI before a release (and would be the wrong one on a branch).
+  python -m pip install -q --no-cache-dir -e ./core
+  python -m pip install -q --no-cache-dir -e ".[cuda]"
 fi
 export LD_LIBRARY_PATH="$(cuda_libs)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
