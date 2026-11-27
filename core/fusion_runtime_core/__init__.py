@@ -11,3 +11,28 @@ try:
     __version__ = _package_version("fusion-runtime-core")
 except PackageNotFoundError:  # source checkout that was never pip-installed
     __version__ = "0.0.0+unknown"
+
+# Public names load on first use: importing one small piece (the voice detector, the echo
+# canceller) doesn't load the whole engine.
+_EXPORTS = {
+    "VoiceEngine": "fusion_runtime_core.engine.orchestrator",
+    "run_single_turn": "fusion_runtime_core.engine.orchestrator",
+    "BrainLLM": "fusion_runtime_core.brain",
+    "EngineSettings": "fusion_runtime_core.config",
+    "TurnSettings": "fusion_runtime_core.config",
+    "VADSettings": "fusion_runtime_core.config",
+    "tool": "fusion_runtime_core.tools",
+    "Tool": "fusion_runtime_core.tools",
+}
+__all__ = list(_EXPORTS)
+
+
+def __getattr__(name: str):
+    import importlib
+
+    module = _EXPORTS.get(name)
+    if module is None:
+        raise AttributeError(f"module 'fusion_runtime_core' has no attribute {name!r}")
+    value = getattr(importlib.import_module(module), name)
+    globals()[name] = value
+    return value

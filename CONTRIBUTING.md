@@ -62,17 +62,21 @@ Two packages, one repo, always released together at the same version:
 ```
 core/fusion_runtime_core/     fusion-runtime-core: the voice engine, numpy + onnxruntime only
 ├── contract/     the interface every model runtime implements
-├── engine/       barge-in, streaming transcripts, speakable text, dead-audio checks
+├── engine/       the conversation loop (VoiceEngine), scheduler, barge-in, streaming, text
 ├── vad/          Silero on onnxruntime (the model ships here), per-turn speech state
 ├── turns/        turn detectors
 ├── audio/        echo cancellation and resampling
-└── telemetry/    events, per-turn timelines, sinks
+├── telemetry/    events, per-turn timelines, sinks
+├── brain.py      BrainLLM: any agent function as the LLM
+├── config.py     plain settings, the same names and defaults as fusion_runtime/config.py
+├── tools.py      @tool functions
+└── testing/      fake runtimes
 
 fusion_runtime/               fusion-runtime: models, server, calls, CLI, on top of the core
 ├── cli/          frun commands, one file per command
 ├── catalog/      model catalog, install checks, downloads
 ├── runtimes/     one adapter per engine, not per model
-├── engine/       orchestrator, scheduler
+├── engine/       PipelineOrchestrator: the core's engine, loading models from a config
 ├── security/     keys, session tokens, limits, origins
 ├── web/          the console and the browser client
 ├── telemetry/    Prometheus metrics on the core's hub
