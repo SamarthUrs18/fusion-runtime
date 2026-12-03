@@ -66,6 +66,11 @@ engine has handed over all its audio. For talking over that part to stop it, the
 know it's still playing: report it with `barge_in.set_playing(True / False)`. On an
 `{"type": "interrupted"}` event, drop the audio you haven't played yet.
 
+**When a turn fails.** If your brain (or the model) raises, that turn is reported as an
+`{"type": "error", "conversation_continues": true, ...}` event, nothing is said for it, and the
+engine keeps listening: the user can just ask again. After `TurnSettings.max_failed_turns` (3)
+failures in a row, run_pipeline raises the last one.
+
 **Your agent's own state.** A brain can take a second argument, `turn`:
 
 ```python

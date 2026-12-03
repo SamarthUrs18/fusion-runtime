@@ -182,6 +182,10 @@ class TurnDetectionConfig(BaseModel):
     # Shorter stops sooner; longer ignores coughs, "mm-hm" and leftover echo of
     # the agent's own voice. Measured as sustained speech by Silero VAD.
     barge_in_min_speech_ms: int = 300
+    # A turn whose LLM fails (an error from the model, the server it's on, or the agent) is reported
+    # to the client as an error event and the call goes on: the caller can ask again. This many
+    # failures in a row end the call. 0 = never.
+    max_failed_turns: int = 3
     # False: the agent always finishes what it's saying; talking over it is heard and answered after.
     # Turns(interruptible=False) in an agent file.
     interruptible: bool = True

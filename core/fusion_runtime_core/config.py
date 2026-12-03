@@ -42,6 +42,9 @@ class TurnSettings:
 
     resume_window_ms: int = 1500  # speaking again this soon continues the last turn; 0 = off
     barge_in_min_speech_ms: int = 300  # how long the user must talk over the agent to stop it
+    # A turn whose brain or model fails is reported (an error event) and the conversation goes
+    # on; this many failures in a row end it. 0 = never.
+    max_failed_turns: int = 3
     interruptible: bool = True
 
     echo_min_match_words: int = 4

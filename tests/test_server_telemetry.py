@@ -179,3 +179,61 @@ def test_health_names_the_server_the_llm_is_on():
     assert server._llm_label(on_vllm) == "vllm"
     in_process = SimpleNamespace(config=PipelineConfig(), resolved_models={})
     assert server._llm_label(in_process) == PipelineConfig().llm.provider.value
+
+
+# ---- one failed turn doesn't end the call -----------------------------------------------------
+
+def _hello() -> bytes:
+    import wave
+    from pathlib import Path
+
+    with wave.open(str(Path(__file__).parent / "fixtures" / "hello.wav")) as w:
+        return w.readframes(w.getnframes())
+
+
+def _fails_once_engine():
+    """The real engine, with fake speech, whose brain fails on the first turn only."""
+    from fusion_runtime_core import BrainLLM, VoiceEngine
+    from fusion_runtime_core.testing.fakes import FakeSTTRuntime, FakeTTSRuntime, fake_spec
+
+    asked = []
+
+    async def brain(messages):
+        asked.append(messages[-1].content)
+        if len(asked) == 1:
+            raise RuntimeError("model API timed out")
+        yield "Here you go."
+
+    class Engine(VoiceEngine):
+        def __init__(self, config):  # what the server builds from its PipelineConfig
+            super().__init__(config, stt=FakeSTTRuntime(fake_spec("stt", step_s=0)), llm=BrainLLM(brain),
+                             tts=FakeTTSRuntime(fake_spec("tts", step_s=0, voices=(config.tts.voice,))))
+
+    return Engine, asked
+
+
+def test_one_failed_turn_keeps_the_browser_session_open(monkeypatch, events):
+    import json
+
+    engine, asked = _fails_once_engine()
+    monkeypatch.setattr(server, "PipelineOrchestrator", engine)
+    turn = _hello() + b"\x00\x00" * 24000  # 1.7 s of speech, 1.5 s of silence
+    with TestClient(server.app, client=("127.0.0.1", 50000)) as client:
+        with client.websocket_connect("/v1/voice/ws") as ws:
+            ws.receive_json()
+            for i in range(0, len(turn), 640):
+                ws.send_bytes(turn[i:i + 640])
+            error = None
+            while error is None:
+                message = ws.receive()
+                if message.get("text") and json.loads(message["text"]).get("type") == "error":
+                    error = json.loads(message["text"])
+            assert error["type"] == "error" and error["conversation_continues"] is True
+            assert error["code"] == "internal_error" and error["turn_id"]
+            for i in range(0, len(turn), 640):  # the same socket: ask again
+                ws.send_bytes(turn[i:i + 640])
+            while not ws.receive().get("bytes"):
+                pass  # the second turn is answered out loud
+        assert len(asked) == 2
+        assert wait_for(lambda: events.named("session.end"))
+        assert events.named("session.end")[0].attrs["reason"] == "client_disconnected"

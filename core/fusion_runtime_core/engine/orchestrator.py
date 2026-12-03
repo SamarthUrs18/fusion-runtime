@@ -33,6 +33,7 @@ from fusion_runtime_core.engine.scheduler import ModelScheduler
 from fusion_runtime_core.engine.streaming import PartialTranscript, TurnTranscriber, raise_if_error
 from fusion_runtime_core.engine.text import END_OF_REPLY, REPLY_CUT_OFF, speakable_segments, words
 from fusion_runtime_core.telemetry import SessionTrace, describe_error, tag_stage, telemetry
+from fusion_runtime_core.telemetry.errors import STAGE_ATTR
 from fusion_runtime_core.tools import Tool, ToolResult
 from fusion_runtime_core.vad import TurnState, VADBase
 from fusion_runtime_core.vad.silero import SileroVAD
@@ -218,6 +219,11 @@ class VoiceEngine:
             already given to you, now (what comes next is the answer to them)
           {"type": "turn_resumed", "replaces": <turn id>} — the user carried on after a pause;
             the reply to that turn was withdrawn and its words join the new turn
+          {"type": "error", "turn_id": ..., "conversation_continues": True, "code": ...,
+            "message": ..., "fix": ..., "retryable": ...} — one turn failed (the brain or the
+            model raised): nothing was said for it, and the conversation keeps listening. After
+            `max_failed_turns` failures in a row (TurnSettings, 3 by default) run_pipeline
+            raises the last one instead
           {"type": "turn.trace", "turn_id": ..., "summary": {...}, "timeline": [...]}
 
         `trace` collects the per-turn timeline and telemetry for this
@@ -830,6 +836,7 @@ class VoiceEngine:
         last_stt_activity = time.monotonic()
         last_turn_started: Optional[float] = None
         last_turn_id: Optional[str] = None  # the turn the latest reply was for
+        failed_turns = 0  # in a row: one failed turn doesn't end the conversation, a run of them does
         turn_numbers = itertools.count(1)  # turn ids when there is no trace to number them
 
         heard_language: Optional[str] = None  # what STT detected most recently (when not fixed in config)
@@ -1298,6 +1305,31 @@ class VoiceEngine:
             response_buffer = ""
             first_token = True
 
+        def turn_cleared() -> None:
+            """Ready for the next turn after one that ended without a reply."""
+            nonlocal first_token, response_buffer
+            if barge_in is not None:
+                barge_in.mark_idle()
+            first_token = True
+            response_buffer = ""
+
+        def turn_failed(e: Exception) -> None:
+            """One failed turn (the brain or the model raised): report it and keep listening. Its
+            words aren't kept or carried into the next turn: the user just asks again."""
+            turn_cleared()
+            conversation.forget_carried()
+            info = describe_error(e, getattr(e, STAGE_ATTR, None) or "llm")
+            turn = trace.responding if trace is not None else None
+            if trace is not None:
+                trace.event("turn.failed", turn=turn, level="error", stage=info.stage or "llm", error=info,
+                            failed_in_a_row=failed_turns,
+                            hint="the conversation keeps listening; the user can ask again")
+                if turn is not None:
+                    trace.end_turn(turn, "error")
+            if emit:
+                emit({"type": "error", "turn_id": turn.turn_id if turn is not None else last_turn_id,
+                      "conversation_continues": True, **info.for_client()})
+
         async def speak_greeting(text: str) -> AsyncIterator[str]:
             """The agent's first words, before the caller says anything.
 
@@ -1351,9 +1383,25 @@ class VoiceEngine:
                     stt_reset.set()
                 start_next_turn()
                 return
-            async with contextlib.aclosing(process_turn(candidate)) as tokens:  # closed on hang-up too
-                async for token in tokens:
-                    yield token
+            nonlocal failed_turns
+            try:
+                async with contextlib.aclosing(process_turn(candidate)) as tokens:  # closed on hang-up too
+                    async for token in tokens:
+                        yield token
+            except Cancelled:
+                # The request was stopped (the user cut in): an interrupted turn, not a failed one.
+                turn_cleared()
+                yield REPLY_CUT_OFF
+                return
+            except Exception as e:
+                failed_turns += 1
+                limit = getattr(turn_config, "max_failed_turns", 3)
+                if limit and failed_turns >= limit:
+                    raise  # a run of failures: the agent can't answer, so the conversation ends
+                turn_failed(e)
+                yield REPLY_CUT_OFF  # nothing half-said is left to be spoken
+                return
+            failed_turns = 0
 
         accumulate_task = asyncio.create_task(accumulate_stt())
         watcher_task = asyncio.create_task(watch_for_turn_end())

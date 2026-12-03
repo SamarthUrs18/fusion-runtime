@@ -45,9 +45,9 @@ async def _mic(pcm: bytes, rate: int = 16000):
         await asyncio.sleep(0.02)
 
 
-def _engine(brain, **settings) -> VoiceEngine:
+def _engine(brain, turns=None, **settings) -> VoiceEngine:
     return VoiceEngine(
-        EngineSettings(turn_detection=TurnSettings(min_silence_ms=400), **settings),
+        EngineSettings(turn_detection=TurnSettings(min_silence_ms=400, **(turns or {})), **settings),
         stt=FakeSTTRuntime(fake_spec("stt", step_s=0)),
         llm=BrainLLM(brain),
         tts=FakeTTSRuntime(fake_spec("tts", step_s=0, sample_rate=16000)),
@@ -272,7 +272,10 @@ async def test_an_anyio_task_group_held_across_pieces():
 
 
 async def test_an_agents_own_time_limit_still_fires():
-    """A stuck call inside the agent's 0.3 s limit ends at 0.3 s, as it would outside the engine."""
+    """A stuck call inside the agent's 0.3 s limit ends at 0.3 s, as it would outside the engine:
+    that turn fails, and the conversation goes on."""
+    errors = []
+
     async def brain(messages):
         async with asyncio.timeout(0.3):
             yield "First part. "
@@ -280,9 +283,14 @@ async def test_an_agents_own_time_limit_still_fires():
             yield "Second part."
 
     started = time.monotonic()
-    with pytest.raises(TimeoutError):
-        await _converse(_engine(brain), _mic(SPEECH + _silence(3.5)))
-    assert time.monotonic() - started < 3.5, "the stuck call ran its full 2 s"
+
+    def on_event(e):
+        if e["type"] == "error":
+            errors.append((e["error_type"], time.monotonic() - started))
+
+    await _converse(_engine(brain), _mic(SPEECH + _silence(3.5)), on_event=on_event)
+    (kind, at), = errors
+    assert kind == "TimeoutError" and at < 3.5, "the stuck call ran its full 2 s"
 
 
 # ---- plain functions never block the engine ---------------------------------------------------
@@ -392,3 +400,69 @@ async def test_hanging_up_mid_reply_closes_the_brain_at_once():
     await conversation.aclose()
     assert log == ["closed"], "the brain was left open until garbage collection"
     await engine.shutdown()
+
+
+# ---- one failed turn doesn't end the conversation ---------------------------------------------
+
+class _Brain:
+    """Fails on the turns listed, answers the others, and remembers what it was asked."""
+
+    def __init__(self, fails_on):
+        self.fails_on, self.asked = set(fails_on), []
+
+    async def __call__(self, messages):
+        self.asked.append([(m.role, m.content) for m in messages[1:]])
+        if len(self.asked) in self.fails_on:
+            raise RuntimeError("model API timed out")
+        yield f"Answer {len(self.asked)}."
+
+
+def _turns(n: int, gap_s: float = 1.2) -> bytes:
+    return b"".join(SPEECH + _silence(gap_s) for _ in range(n)) + _silence(1.0)
+
+
+async def test_a_failed_turn_is_reported_and_the_next_one_answered():
+    brain, events = _Brain(fails_on={1}), []
+    await _converse(_engine(brain), _mic(_turns(2)), on_event=events.append)
+    errors = [e for e in events if e["type"] == "error"]
+    said = [e["text"] for e in events if e["type"] == "response" and e.get("is_final")]
+    assert len(errors) == 1 and errors[0]["conversation_continues"] is True
+    assert errors[0]["turn_id"] == "t1" and errors[0]["error_type"] == "RuntimeError" and errors[0]["code"]
+    assert said == ["Answer 2."]
+    # The failed turn left nothing behind: the second question arrives on its own.
+    assert len(brain.asked[1]) == 1 and brain.asked[1][0][0] == "user"
+    assert brain.asked[1][0][1] == brain.asked[0][-1][1]
+
+
+async def test_failures_in_a_row_end_the_conversation_and_a_success_resets_the_count():
+    with pytest.raises(RuntimeError, match="timed out"):
+        await _converse(_engine(_Brain(fails_on={1, 2}), turns={"max_failed_turns": 2}), _mic(_turns(3)))
+
+    events = []
+    brain = _Brain(fails_on={1, 3})  # fail, answer, fail: never two in a row
+    await _converse(_engine(brain, turns={"max_failed_turns": 2}), _mic(_turns(3)), on_event=events.append)
+    assert len(brain.asked) == 3 and sum(e["type"] == "error" for e in events) == 2
+
+
+async def test_an_interrupted_or_hung_up_turn_is_not_an_error():
+    events = []
+
+    async def brain(messages):
+        await asyncio.sleep(6)  # thinking when the user cuts in
+        yield "Here is a long answer."
+
+    await _converse(_engine(brain), _mic(SPEECH + _silence(1.2) + SPEECH + _silence(1.5)), on_event=events.append)
+    assert "interrupted" in [e["type"] for e in events]
+    assert not [e for e in events if e["type"] == "error"]
+
+    events.clear()
+    engine = _engine(brain)
+    await engine.initialize()
+    conversation = engine.run_pipeline(_mic(SPEECH + _silence(5)), system_prompt="s", on_event=events.append)
+    task = asyncio.ensure_future(conversation.__anext__())
+    await asyncio.sleep(3.0)  # the brain is thinking: the app hangs up
+    task.cancel()
+    await asyncio.wait({task})
+    await conversation.aclose()
+    await engine.shutdown()
+    assert not [e for e in events if e["type"] == "error"]

@@ -110,6 +110,10 @@ class Conversation:
         return (f"{self.system_prompt}\n\nThe call has started and you have already said: "
                 f"\"{self.greeting}\" Don't greet the caller again.")
 
+    def forget_carried(self) -> None:
+        """Drop words waiting to join the next message (their turn failed; the user asks again)."""
+        self._carried_user_text = ""
+
     @property
     def has_carried_text(self) -> bool:
         return bool(self._carried_user_text)
