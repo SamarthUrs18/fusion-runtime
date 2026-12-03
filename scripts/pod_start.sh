@@ -118,10 +118,14 @@ step "fusion"
 [[ -d "$REPO" ]] || fail "no fusion-runtime checkout at $REPO. Clone it first:
   git clone https://github.com/SamarthUrs18/fusion-runtime.git $REPO"
 cd "$REPO"
-if command -v frun >/dev/null 2>&1; then
+# Installed means this checkout's version of both packages, importable: an updated checkout needs
+# the new core (fusion-runtime pins it exactly), and `frun` alone being on PATH doesn't say so.
+want="$(python -c 'import tomllib; print(tomllib.load(open("core/pyproject.toml", "rb"))["project"]["version"])')"
+have="$(python -c 'import fusion_runtime, fusion_runtime_core; from importlib.metadata import version as v; print(v("fusion-runtime-core"), v("fusion-runtime"))' 2>/dev/null || true)"
+if command -v frun >/dev/null 2>&1 && [[ "$have" == "$want $want" ]]; then
   echo "installed ($(frun version 2>/dev/null | head -1))"
 else
-  echo "not installed (the container disk was reset); installing"
+  echo "not installed, or not this checkout's version ($want; have: ${have:-none}); installing"
   python -m pip install -q --upgrade pip
   # The core from this checkout first: fusion-runtime pins it at the same version, which
   # isn't on PyPI before a release (and would be the wrong one on a branch).

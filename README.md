@@ -41,6 +41,17 @@ pip install fusion-runtime
 The first install can sit quiet for a few minutes: where there's no ready-made llama.cpp for your
 machine, pip builds it. That's normal.
 
+**On an NVIDIA GPU** (Linux), install the `cuda` extra too. It brings the CUDA 12.8 libraries
+Whisper and Kokoro run on (cuBLAS, cuDNN, cuFFT, cuRAND), and they go first on the library path:
+
+```bash
+pip install "fusion-runtime[cuda]"
+export LD_LIBRARY_PATH="$(python -c "import glob, os, site; print(':'.join(sorted(glob.glob(os.path.join(site.getsitepackages()[0], 'nvidia', '*', 'lib')))))")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
+frun doctor      # checks they load
+```
+
+The GPU Docker image and `scripts/pod_start.sh` do both for you.
+
 An agent is one file. This is the whole thing:
 
 ```python

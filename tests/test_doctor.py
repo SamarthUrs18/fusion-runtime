@@ -147,3 +147,35 @@ def test_ok_results_hide_fix_text(monkeypatch):
     monkeypatch.setattr(_checks, "run_checks", _fake_run([("System", [CheckResult(OK, "Python 3.11", "unused")])]))
     result = runner.invoke(app, ["doctor"])
     assert "unused" not in result.output and "All good." in result.output
+
+
+# ---- CUDA libraries (the cuda extra) --------------------------------------------------------
+
+def _linux_with_nvidia(monkeypatch, loads, pip_installed=()):
+    monkeypatch.setattr(_checks.sys, "platform", "linux")
+    monkeypatch.setattr(_checks, "_nvidia_driver", lambda: True)
+    monkeypatch.setattr(_checks, "_loads", lambda library: library in loads)
+    monkeypatch.setattr(_checks, "_pip_library", lambda library: "/x" if library in pip_installed else None)
+
+
+def test_missing_cuda_libraries_point_to_the_cuda_extra(monkeypatch):
+    _linux_with_nvidia(monkeypatch, loads={"libcudart.so.12"})
+    (result,) = _checks.check_cuda_libraries()
+    assert result.status == FAIL and "cuBLAS" in result.message and "cuDNN" in result.message
+    assert "fusion-runtime[cuda]" in result.fix
+
+
+def test_cuda_libraries_installed_but_not_found_point_to_the_library_path(monkeypatch):
+    _linux_with_nvidia(monkeypatch, loads=set(), pip_installed=set(_checks.CUDA_LIBRARIES.values()))
+    (result,) = _checks.check_cuda_libraries()
+    assert result.status == FAIL and "LD_LIBRARY_PATH" in result.fix
+
+
+def test_cuda_libraries_that_load_pass(monkeypatch):
+    _linux_with_nvidia(monkeypatch, loads=set(_checks.CUDA_LIBRARIES.values()))
+    assert [r.status for r in _checks.check_cuda_libraries()] == [OK]
+
+
+def test_no_cuda_check_without_an_nvidia_driver(monkeypatch):
+    monkeypatch.setattr(_checks, "_nvidia_driver", lambda: False)
+    assert _checks.check_cuda_libraries() == []

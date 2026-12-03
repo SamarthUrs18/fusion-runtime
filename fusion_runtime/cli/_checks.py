@@ -184,6 +184,60 @@ def check_engines() -> List[CheckResult]:
 
 # ---- Acceleration --------------------------------------------------------------
 
+# The CUDA libraries Whisper (CTranslate2) and Kokoro (onnxruntime) load on an NVIDIA GPU. They
+# come with the `cuda` extra; torch used to bring them, so an install without it now has none.
+CUDA_LIBRARIES = {
+    "CUDA runtime": "libcudart.so.12",
+    "cuBLAS": "libcublas.so.12",
+    "cuDNN": "libcudnn.so.9",
+    "cuFFT": "libcufft.so.11",
+    "cuRAND": "libcurand.so.10",
+}
+CUDA_EXTRA_FIX = 'pip install "fusion-runtime[cuda]" (see the README: "On an NVIDIA GPU")'
+LIBRARY_PATH_FIX = (
+    'Put the cuda extra\'s libraries first on the library path, as the README shows: '
+    'export LD_LIBRARY_PATH=".../site-packages/nvidia/*/lib:$LD_LIBRARY_PATH"'
+)
+
+
+def _nvidia_driver() -> bool:
+    return os.path.exists("/proc/driver/nvidia/version") or shutil.which("nvidia-smi") is not None
+
+
+def _loads(library: str) -> bool:
+    import ctypes
+
+    try:
+        ctypes.CDLL(library)
+        return True
+    except OSError:
+        return False
+
+
+def _pip_library(library: str) -> Optional[Path]:
+    """Where the cuda extra put a library, if it did."""
+    import glob
+    import site
+
+    for root in site.getsitepackages():
+        for found in glob.glob(os.path.join(root, "nvidia", "*", "lib", library)):
+            return Path(found)
+    return None
+
+
+def check_cuda_libraries() -> List[CheckResult]:
+    """On Linux with an NVIDIA driver: do the libraries the speech models need load?"""
+    if not sys.platform.startswith("linux") or not _nvidia_driver():
+        return []
+    missing = [name for name, library in CUDA_LIBRARIES.items() if not _loads(library)]
+    if not missing:
+        return [CheckResult(OK, "CUDA libraries for Whisper and Kokoro load")]
+    if all(_pip_library(CUDA_LIBRARIES[name]) is not None for name in missing):
+        return [CheckResult(FAIL, f"{', '.join(missing)} installed but not found when loading", LIBRARY_PATH_FIX)]
+    return [CheckResult(FAIL, f"{', '.join(missing)} missing: Whisper and Kokoro fall back to the CPU or fail",
+                        CUDA_EXTRA_FIX)]
+
+
 def _cuda_device_count() -> int:
     try:
         with quiet_native_output():
@@ -354,7 +408,7 @@ def check_audio() -> List[CheckResult]:
 SECTIONS: List[tuple] = [
     ("System", [check_python, check_machine, check_disk, check_port]),
     ("Libraries", [check_silero_loads, check_engines]),
-    ("Acceleration", [check_acceleration]),
+    ("Acceleration", [check_acceleration, check_cuda_libraries]),
     ("Models", [check_models]),
     ("LLM endpoint", [check_llm_endpoint]),
     ("Audio (for frun talk)", [check_audio]),
