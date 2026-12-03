@@ -18,6 +18,7 @@ _EXPORTS = {
     "VoiceEngine": "fusion_runtime_core.engine.orchestrator",
     "run_single_turn": "fusion_runtime_core.engine.orchestrator",
     "BrainLLM": "fusion_runtime_core.brain",
+    "BrainTurn": "fusion_runtime_core.brain",
     "EngineSettings": "fusion_runtime_core.config",
     "TurnSettings": "fusion_runtime_core.config",
     "VADSettings": "fusion_runtime_core.config",

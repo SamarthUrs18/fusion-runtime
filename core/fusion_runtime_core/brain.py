@@ -15,7 +15,22 @@ be a model (an LLM runtime), or an agent you already have, with its own memory, 
 
 The function may be an async generator (best: speech starts with the first sentence), or return
 a string, or an iterator of strings, directly or from a coroutine. Streamed text is spoken a
-sentence at a time as it arrives.
+sentence at a time as it arrives. A plain `def` (not `async def`) and a plain iterator are run
+on worker threads, so a slow one never holds up the engine; up to `max_concurrency` of them at
+once. A thread can't be stopped from outside, though: when the user cuts in, a plain call (or the
+piece a plain iterator is making) runs to its end, and only then is the iterator closed. Write
+the brain as `async def` for it to stop in the middle of a wait.
+
+An agent that keeps its own state can also take a second argument, `turn` (a BrainTurn):
+
+    async def my_agent(messages, turn):
+        ...
+
+`turn.session_id` says which conversation this is: one engine runs any number at once, and each
+gets its own. `turn.turn_id` names this turn within it. `turn.replaces` is set when the user
+paused, the agent was asked, and they carried on talking: that earlier turn is withdrawn, and
+`messages[-1]` now holds both parts of what they said. Anything the agent did or remembered for
+the `replaces` turn should be undone or ignored, or it acts twice.
 
 When the user interrupts, the engine stops asking for text and the generator is closed, so an
 agent written as `async for ... yield` stops there too (put cleanup in `finally`). What the agent
@@ -23,7 +38,9 @@ does with its own tools is its business: the engine only hears the words.
 """
 import asyncio
 import inspect
-from typing import Any, AsyncIterator, Callable, List, Optional
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import dataclass
+from typing import Any, AsyncIterator, Callable, Optional
 
 from fusion_runtime_core.contract import (
     Capabilities,
@@ -31,11 +48,21 @@ from fusion_runtime_core.contract import (
     LLMChunk,
     LLMRequest,
     LLMRuntime,
-    Message,
     ModelSpec,
 )
 
-Brain = Callable[[List[Message]], Any]
+Brain = Callable[..., Any]
+
+_END = object()
+
+
+@dataclass(frozen=True)
+class BrainTurn:
+    """What the engine knows about the call it is making, for a brain with its own state."""
+
+    session_id: Optional[str]  # the conversation: one run_pipeline call
+    turn_id: Optional[str]  # this turn, unique within the conversation
+    replaces: Optional[str] = None  # a withdrawn turn whose words are now part of this one
 
 
 class BrainLLM(LLMRuntime):
@@ -48,6 +75,9 @@ class BrainLLM(LLMRuntime):
         super().__init__(ModelSpec(stage="llm", runtime="brain", model=label))
         self.brain = brain
         self._max_concurrency = max_concurrency
+        self._turn_argument = _turn_argument(brain)
+        self._runs_on_loop = _is_async(brain)
+        self._pool: Optional[ThreadPoolExecutor] = None  # for a plain `def` brain, made when needed
 
     @property
     def capabilities(self) -> Capabilities:
@@ -59,24 +89,70 @@ class BrainLLM(LLMRuntime):
     async def load(self) -> None:
         pass
 
+    async def close(self) -> None:
+        if self._pool is not None:
+            self._pool.shutdown(wait=False)
+            self._pool = None
+
+    def _threads(self) -> ThreadPoolExecutor:
+        if self._pool is None:
+            # As many as there can be replies at once (threads start only as they're needed).
+            self._pool = ThreadPoolExecutor(max_workers=self._max_concurrency, thread_name_prefix="fusion-brain")
+        return self._pool
+
     async def generate(self, request: LLMRequest) -> AsyncIterator[LLMChunk]:
         if request.tools:
             raise InvalidRequest("a BrainLLM brings its own tools: pass none to the engine")
         request.cancel.raise_if_cancelled()
-        pieces = _as_async_pieces(self.brain(list(request.messages)))
+        args: list = [list(request.messages)]
+        kwargs: dict = {}
+        if self._turn_argument:
+            turn = BrainTurn(request.session_id, request.turn_id, request.replaces_turn)
+            if self._turn_argument == "positional":
+                args.append(turn)
+            else:
+                kwargs["turn"] = turn
+        if self._runs_on_loop:
+            result = self.brain(*args, **kwargs)
+        else:  # a plain function may block (a model call, a lookup): never on the event loop
+            result = await asyncio.get_running_loop().run_in_executor(
+                self._threads(), lambda: self.brain(*args, **kwargs))
+        pieces = _as_async_pieces(result, self._threads)
         try:
             async for piece in pieces:
                 request.cancel.raise_if_cancelled()
                 if piece:
                     yield LLMChunk(text=str(piece))
         finally:
-            aclose = getattr(pieces, "aclose", None)
-            if aclose is not None:
-                await aclose()  # the user cut in, or the reply is done: stop the agent's generator too
+            await pieces.aclose()  # the user cut in, or the reply is done: stop the agent too
         yield LLMChunk(finish_reason="stop")
 
 
-async def _as_async_pieces(result) -> AsyncIterator[str]:
+def _turn_argument(brain: Brain) -> Optional[str]:
+    """How this brain takes the turn: to a parameter named `turn` (passed as `turn=`), or as a
+    second positional parameter with no default. Anything else (`brain(messages, history=None)`,
+    `agent.respond(messages, stream=True)`) is left alone."""
+    try:
+        params = list(inspect.signature(brain).parameters.values())
+    except (TypeError, ValueError):
+        return None
+    named = next((p for p in params if p.name == "turn"), None)
+    if named is not None:
+        return "positional" if named.kind == named.POSITIONAL_ONLY else "keyword"
+    positional = [p for p in params if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    if len(positional) >= 2 and positional[1].default is inspect.Parameter.empty:
+        return "positional"
+    return None
+
+
+def _is_async(brain: Brain) -> bool:
+    candidates = [brain]
+    if not inspect.isroutine(brain):  # an object with an async __call__ counts too
+        candidates.append(type(brain).__call__)
+    return any(inspect.iscoroutinefunction(f) or inspect.isasyncgenfunction(f) for f in candidates)
+
+
+async def _as_async_pieces(result, threads: Callable[[], ThreadPoolExecutor]) -> AsyncIterator[str]:
     """Whatever the brain returned, as an async stream of text pieces."""
     if inspect.isawaitable(result) and not hasattr(result, "__aiter__"):
         result = await result
@@ -95,8 +171,44 @@ async def _as_async_pieces(result) -> AsyncIterator[str]:
                 await aclose()
         return
     if hasattr(result, "__iter__"):
-        for piece in result:
+        async for piece in _from_thread(iter(result), threads()):
             yield piece
-            await asyncio.sleep(0)  # a long synchronous iterator mustn't hold the event loop
         return
     raise TypeError(f"a brain returns text, or an (async) iterator of text, not {type(result).__name__}")
+
+
+async def _from_thread(pieces, pool: ThreadPoolExecutor) -> AsyncIterator[str]:
+    """A plain iterator's pieces, each one made on a worker thread. When the engine stops asking
+    (the user cut in), a generator is closed there too, once the piece it's making is done."""
+    loop = asyncio.get_running_loop()
+    step: Optional[asyncio.Future] = None
+    try:
+        while True:
+            step = loop.run_in_executor(pool, next, pieces, _END)
+            piece = await asyncio.shield(step)
+            step = None
+            if piece is _END:
+                return
+            yield piece
+    finally:
+        close = getattr(pieces, "close", None)
+        if close is not None:
+            if step is not None and not step.done():
+                # Still making a piece: a generator can't be closed mid-step, so close it after.
+                step.add_done_callback(lambda _: _close_on(pool, close))
+            else:
+                _close_on(pool, close)
+
+
+def _close_on(pool: ThreadPoolExecutor, close: Callable[[], Any]) -> None:
+    try:
+        pool.submit(_quietly, close)
+    except RuntimeError:  # the engine has shut down: close it here instead
+        _quietly(close)
+
+
+def _quietly(close: Callable[[], Any]) -> None:
+    try:
+        close()
+    except Exception:
+        pass

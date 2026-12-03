@@ -50,6 +50,21 @@ default; other rates are resampled). The engine decides when the user has finish
 they said to your brain, speaks the reply as it streams, and stops speaking (and closes your
 brain's generator) when the user talks over it. Your agent keeps its own memory and tools. One
 engine serves several conversations at once; each `run_pipeline` call is one.
+**Your agent's own state.** A brain can take a second argument, `turn`:
+
+```python
+async def brain(messages, turn):
+    turn.session_id   # which conversation: each run_pipeline call is its own
+    turn.turn_id      # this turn, unique within it
+    turn.replaces     # set when the user paused, your agent was asked, then they carried on:
+                      # that turn is withdrawn and messages[-1] holds both parts. Undo or ignore
+                      # what you did for it, or your agent acts twice.
+```
+
+A plain `def` brain (or one that returns a plain iterator) runs on worker threads, so a blocking
+call in it doesn't stall the engine: other conversations, and listening in this one, carry on.
+But a thread can't be stopped from outside: when the user cuts in, the call (or the piece being
+made) runs to its end before the brain is closed.
 
 Speech-to-text and text-to-speech plug in through `fusion_runtime_core.contract.STTRuntime` and
 `TTSRuntime`. fusion-runtime's Whisper and Kokoro are such runtimes, and

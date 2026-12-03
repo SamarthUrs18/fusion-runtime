@@ -30,12 +30,17 @@ CHUNK = 640  # 20 ms of 16 kHz 16-bit mono
 
 # ---- the brain: replace this with your agent ------------------------------------------------
 
-async def brain(messages):
+async def brain(messages, turn):
     """messages: the system prompt, then the conversation; the last one is what was just said.
 
     Yield the reply in pieces: speech starts as soon as the first sentence is complete. Your
-    agent keeps its own memory and tools; the engine only needs the words.
+    agent keeps its own memory and tools; the engine only needs the words. `turn` is for an
+    agent with its own state: which conversation and turn this is, and `turn.replaces`, a turn
+    the user took back by carrying on after a pause (its words are in this message too).
     """
+    if turn.replaces:
+        print(f"  ({turn.turn_id} replaces {turn.replaces}: undo anything done for it)")
+
     heard = messages[-1].content.strip().rstrip(".?!")
     yield f"You said: {heard}."
     await asyncio.sleep(0.2)  # e.g. your agent thinking, or a model streaming from somewhere else

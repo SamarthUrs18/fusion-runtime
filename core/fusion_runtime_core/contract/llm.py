@@ -37,6 +37,12 @@ class LLMRequest(Request):
     top_p: float = 0.9
     stop: Tuple[str, ...] = ()
     tools: Tuple[ToolSpec, ...] = ()
+    # Which turn of the conversation (session_id) this reply is for, unique within it. A
+    # runtime keeps no conversation state, but an agent behind one may (see BrainLLM).
+    turn_id: Optional[str] = None
+    # The user paused, a reply to `replaces_turn` was started, and they carried on: that turn is
+    # withdrawn and this request's last message holds both parts of what they said.
+    replaces_turn: Optional[str] = None
 
 
 @dataclass

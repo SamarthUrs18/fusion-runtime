@@ -7,6 +7,7 @@ through `fusion_runtime_core.brain.BrainLLM`) and text-to-speech it is given. fu
 import asyncio
 import contextlib
 import difflib
+import itertools
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -208,6 +209,8 @@ class VoiceEngine:
         on_event(dict) — optional callback receiving live events:
           {"type": "transcript", "text": ..., "is_final": bool}
           {"type": "response", "text": <chunk so far>}
+          {"type": "turn_resumed", "replaces": <turn id>} — the user carried on after a pause;
+            the reply to that turn was withdrawn and its words join the new turn
           {"type": "turn.trace", "turn_id": ..., "summary": {...}, "timeline": [...]}
 
         `trace` collects the per-turn timeline and telemetry for this
@@ -812,6 +815,8 @@ class VoiceEngine:
         detector_failed = False
         last_stt_activity = time.monotonic()
         last_turn_started: Optional[float] = None
+        last_turn_id: Optional[str] = None  # the turn the latest reply was for
+        turn_numbers = itertools.count(1)  # turn ids when there is no trace to number them
 
         heard_language: Optional[str] = None  # what STT detected most recently (when not fixed in config)
 
@@ -1026,29 +1031,35 @@ class VoiceEngine:
                 stt_reset.set()
             start_next_turn()
 
-        def resume_previous_turn() -> None:
+        def resume_previous_turn() -> Optional[str]:
             """If the user cut off the last reply right after their turn ended, they weren't done:
-            fold that turn into this one instead of answering it separately."""
+            fold that turn into this one instead of answering it separately. Returns the turn id
+            it replaces: the brain was already asked about it, and may have acted on it."""
             window_s = turn_config.resume_window_ms / 1000
             fired_at = getattr(barge_in, "fired_at", None)
             if not window_s or last_turn_started is None or fired_at is None:
-                return
+                return None
             gap_s = fired_at - last_turn_started
             if not 0 <= gap_s <= window_s:
-                return
+                return None
             retracted = conversation.retract_last_turn()
             if retracted is None and not conversation.has_carried_text:
-                return
+                return None
             if trace is not None:
                 trace.event("turn.resumed", turn=trace.listening_turn(), stage="turn", gap_ms=round(gap_s * 1000),
                             window_ms=turn_config.resume_window_ms,
                             hint="the user kept talking right after a pause, so both parts are answered as one turn")
             if emit:
-                emit({"type": "turn_resumed"})
+                emit({"type": "turn_resumed", "replaces": last_turn_id})
+            return last_turn_id
 
         async def process_turn(transcript: str) -> AsyncIterator[str]:
-            nonlocal first_token, response_buffer, last_bot_text, last_turn_started
-            resume_previous_turn()
+            nonlocal first_token, response_buffer, last_bot_text, last_turn_started, last_turn_id
+            replaces = resume_previous_turn()
+            if replaces is None and conversation.has_carried_text:
+                # The last turn was cut off before the brain said anything (it was thinking), so
+                # its words join this one: that turn is replaced too, however long ago it was.
+                replaces = last_turn_id
             last_turn_started = time.monotonic()
             turn = None
             if trace is not None:
@@ -1066,6 +1077,8 @@ class VoiceEngine:
                 # (and duplicate) speech we've already acted on.
                 stt_reset.set()
             start_next_turn()
+            turn_id = turn.turn_id if turn is not None else f"t{next(turn_numbers)}"
+            last_turn_id = turn_id
 
             messages = conversation.messages_for(transcript)
 
@@ -1110,6 +1123,8 @@ class VoiceEngine:
                     deadline=time.monotonic(),
                     language=turn_language(),
                     tools=offered,
+                    turn_id=turn_id,
+                    replaces_turn=replaces,
                 )
                 async with llm_scheduler.slot(request) as slot:
                     if turn is not None:
