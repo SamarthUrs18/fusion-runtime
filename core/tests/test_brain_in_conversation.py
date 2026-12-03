@@ -237,13 +237,45 @@ async def _said(brain) -> str:
 
 
 async def test_an_asyncio_time_limit_held_across_pieces():
+    """The limit belongs to the task that entered it: read in another task, it never fires."""
     async def brain(messages):
-        async with asyncio.timeout(30):
-            yield "First part. "
-            await asyncio.sleep(0.05)
-            yield "Second part."
+        try:
+            async with asyncio.timeout(0.3):
+                yield "First part. "
+                await asyncio.sleep(2)  # a slow step
+                yield "Second part."
+        except TimeoutError:
+            yield "Sorry, that took too long."
 
-    assert await _said(brain) == "First part. Second part."
+    assert await _said(brain) == "First part. Sorry, that took too long."
+
+
+async def test_an_agent_that_turns_the_stop_into_its_own_error_leaves_nothing_unretrieved():
+    """Stopped mid-thought, an SDK may raise its own error: nobody waits for it, and asyncio must
+    not report it as a "Future exception was never retrieved"."""
+    import gc
+
+    class AgentStopped(Exception):
+        pass
+
+    async def brain(messages):
+        try:
+            await asyncio.sleep(6)
+            yield "Long answer."
+        except asyncio.CancelledError:
+            raise AgentStopped("stopped by the user")
+
+    loop = asyncio.get_running_loop()
+    reported = []
+    previous = loop.get_exception_handler()
+    loop.set_exception_handler(lambda _, context: reported.append(context.get("message")))
+    try:
+        await _converse(_engine(brain), _mic(SPEECH + _silence(1.2) + SPEECH + _silence(2.0)))
+        gc.collect()
+        await asyncio.sleep(0.1)
+    finally:
+        loop.set_exception_handler(previous)
+    assert reported == []
 
 
 async def test_an_anyio_time_limit_held_across_pieces():
@@ -466,3 +498,23 @@ async def test_an_interrupted_or_hung_up_turn_is_not_an_error():
     await conversation.aclose()
     await engine.shutdown()
     assert not [e for e in events if e["type"] == "error"]
+
+
+async def test_a_reply_that_swallows_the_stop_is_still_stopped():
+    """An LLM runtime (not BrainLLM, which checks the cancel token) that catches the cancellation
+    and goes on producing words must not keep the engine waiting."""
+    from fusion_runtime_core.engine.orchestrator import _Reader
+
+    async def stubborn():
+        while True:
+            try:
+                await asyncio.sleep(6)
+            except asyncio.CancelledError:
+                pass  # ignores being stopped
+            yield "more"
+
+    reader = _Reader(stubborn())
+    piece = reader.next()
+    await asyncio.sleep(0.05)
+    await asyncio.wait_for(reader.stop(), 1.0)
+    assert not piece.done() or piece.cancelled()

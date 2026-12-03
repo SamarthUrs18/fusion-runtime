@@ -1649,6 +1649,7 @@ class _Reader:
         self._items = items
         self._asks: asyncio.Queue = asyncio.Queue()
         self._reading = False
+        self._stopped = False  # nobody waits for the read in progress any more
         self._task = asyncio.ensure_future(self._read())
 
     def next(self) -> asyncio.Future:
@@ -1662,12 +1663,14 @@ class _Reader:
 
     async def stop(self) -> None:
         """Stop now, also in the middle of a read, and close the iterator."""
+        self._stopped = True
         self._task.cancel()
         await asyncio.wait({self._task})
 
     async def aclose(self) -> None:
         """Close it once nothing more is wanted. A read already under way is stopped."""
         if self._reading:  # nobody is waiting for that item any more
+            self._stopped = True
             self._task.cancel()
         elif not self._task.done():
             self._asks.put_nowait(None)
@@ -1689,9 +1692,15 @@ class _Reader:
                     future.set_result(_END_OF_STREAM)
                     return
                 except Exception as e:
-                    future.set_exception(e)
+                    # Stopped mid-read, an agent may turn the cancellation into an error of its
+                    # own: nobody is waiting for it, so it isn't set (asyncio would report it as
+                    # never retrieved).
+                    if not self._stopped:
+                        future.set_exception(e)
                     return
                 self._reading = False
+                if self._stopped:
+                    return  # it went on after being stopped (it swallowed the cancellation): enough
                 if not future.done():
                     future.set_result(item)
         finally:
