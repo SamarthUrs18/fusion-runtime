@@ -11,6 +11,7 @@ import numpy as np
 import pytest
 
 from fusion_runtime_core import (
+    BargeInState,
     BrainLLM,
     BrainTurn,
     EngineSettings,
@@ -86,6 +87,8 @@ class LoopWatch:
         self._task.cancel()
 
 
+# ---- what the brain is told ----------------------------------------------------------------------
+
 async def test_two_conversations_at_once_are_told_apart():
     seen = []
 
@@ -125,6 +128,22 @@ async def test_carrying_on_after_a_pause_tells_the_brain_which_turn_it_replaces(
     assert said_both.startswith(said_first) and len(said_both) > len(said_first)
 
 
+async def test_a_brain_cut_off_while_thinking_is_replaced_even_after_the_resume_window():
+    """Cut off before saying anything, its words carry into the next message however late that
+    comes: the brain must hear that the earlier turn is replaced."""
+    calls = []
+
+    async def brain(messages, turn):
+        calls.append((turn.turn_id, turn.replaces, messages[-1].content))
+        if len(calls) == 1:
+            await asyncio.sleep(6)  # running a tool; the user speaks again 2.6 s after their turn
+        yield "Okay."
+
+    await _converse(_engine(brain), _mic(SPEECH + _silence(2.6) + SPEECH + _silence(2.0)))
+    (first, _, said_first), (_, replaces, said_both) = calls
+    assert replaces == first and said_both.startswith(said_first)
+
+
 def test_the_turn_is_given_only_to_brains_that_ask_for_it():
     async def plain(messages): ...
     async def positional(messages, context): ...
@@ -158,6 +177,115 @@ async def test_a_brain_with_an_optional_history_parameter_gets_no_turn():
     await _converse(_engine(brain), _mic(SPEECH + _silence(1.5)))
     assert got == [None]
 
+
+# ---- interrupting -----------------------------------------------------------------------------
+
+async def test_talking_over_a_reply_that_is_still_playing_interrupts_it_when_playback_is_reported():
+    """Generating counts by itself; audio still playing counts once the app says so."""
+    events = []
+
+    async def brain(messages):
+        yield "This is the first sentence of a fairly long answer that takes a while to say. "
+        yield "And this is the second sentence, which is just as long as the first one was. "
+
+    barge_in = BargeInState()
+    engine = _engine(brain)
+    await engine.initialize()
+    async for _ in engine.run_pipeline(_mic(SPEECH + _silence(0.9) + SPEECH + _silence(1.5)), system_prompt="s",
+                                       barge_in=barge_in, on_event=lambda e: events.append(e["type"])):
+        barge_in.set_playing(True)  # the app's speaker: still playing what it was given
+    await engine.shutdown()
+    assert "interrupted" in events
+
+
+async def test_a_brain_that_is_still_thinking_stops_when_the_user_talks_over_it():
+    log = []
+
+    async def brain(messages):
+        log.append("called")
+        try:
+            await asyncio.sleep(6)  # thinking, or running a tool
+            yield "Here is a long answer."
+        finally:
+            log.append(("closed", time.monotonic()))
+
+    def on_event(e):
+        if e["type"] == "interrupted":
+            log.append(("interrupted", time.monotonic()))
+
+    await _converse(_engine(brain), _mic(SPEECH + _silence(1.2) + SPEECH + _silence(1.5)), on_event=on_event)
+    interrupted = next(t for name, t in (x for x in log if isinstance(x, tuple)) if name == "interrupted")
+    closed = next(t for name, t in (x for x in log if isinstance(x, tuple)) if name == "closed")
+    assert closed - interrupted < 0.5, "the brain was left thinking after the user cut in"
+
+
+# ---- what an agent holds across its pieces stays its own -------------------------------------
+
+def _anyio():
+    return pytest.importorskip("anyio")  # not a core dependency; agents' SDKs bring it
+
+
+async def _said(brain) -> str:
+    said = []
+
+    def on_event(e):
+        if e["type"] == "response" and e.get("is_final"):
+            said.append(e["text"])
+
+    await _converse(_engine(brain), _mic(SPEECH + _silence(2.0)), on_event=on_event)
+    return said[-1] if said else ""
+
+
+async def test_an_asyncio_time_limit_held_across_pieces():
+    async def brain(messages):
+        async with asyncio.timeout(30):
+            yield "First part. "
+            await asyncio.sleep(0.05)
+            yield "Second part."
+
+    assert await _said(brain) == "First part. Second part."
+
+
+async def test_an_anyio_time_limit_held_across_pieces():
+    anyio = _anyio()
+
+    async def brain(messages):
+        with anyio.fail_after(30):
+            yield "First part. "
+            await asyncio.sleep(0.05)
+            yield "Second part."
+
+    assert await _said(brain) == "First part. Second part."
+
+
+async def test_an_anyio_task_group_held_across_pieces():
+    anyio = _anyio()
+
+    async def brain(messages):
+        async with anyio.create_task_group() as tasks:
+            tasks.start_soon(anyio.sleep, 0.01)
+            yield "First part. "
+            await asyncio.sleep(0.05)
+            yield "Second part."
+
+    assert await _said(brain) == "First part. Second part."
+
+
+async def test_an_agents_own_time_limit_still_fires():
+    """A stuck call inside the agent's 0.3 s limit ends at 0.3 s, as it would outside the engine."""
+    async def brain(messages):
+        async with asyncio.timeout(0.3):
+            yield "First part. "
+            await asyncio.sleep(2)
+            yield "Second part."
+
+    started = time.monotonic()
+    with pytest.raises(TimeoutError):
+        await _converse(_engine(brain), _mic(SPEECH + _silence(3.5)))
+    assert time.monotonic() - started < 3.5, "the stuck call ran its full 2 s"
+
+
+# ---- plain functions never block the engine ---------------------------------------------------
 
 async def test_a_plain_function_brain_runs_off_the_event_loop():
     def brain(messages):
@@ -210,6 +338,8 @@ async def test_plain_function_brains_answer_as_many_at_once_as_the_brain_says_it
     assert max(finished) < 0.9, f"answers queued for threads: {sorted(round(t, 1) for t in finished)}"
 
 
+# ---- the microphone's rate ----------------------------------------------------------------------
+
 async def test_a_48_khz_microphone_is_heard_like_a_16_khz_one():
     async def heard_at(rate: int, audio: bytes):
         heard = []
@@ -239,3 +369,26 @@ async def test_a_microphone_rate_that_cant_work_is_refused_at_start(rate):
 def test_voice_detection_has_no_rate_of_its_own():
     with pytest.raises(TypeError):
         VADSettings(sample_rate=8000)
+
+
+# ---- hanging up -----------------------------------------------------------------------------------
+
+async def test_hanging_up_mid_reply_closes_the_brain_at_once():
+    log = []
+
+    async def brain(messages):
+        try:
+            for i in range(50):
+                yield f"Word {i} of the reply. "
+                await asyncio.sleep(0.02)
+        finally:
+            log.append("closed")
+
+    engine = _engine(brain)
+    await engine.initialize()
+    conversation = engine.run_pipeline(_mic(SPEECH + _silence(5)), system_prompt="s")
+    async for _ in conversation:
+        break  # the first audio: the app hangs up
+    await conversation.aclose()
+    assert log == ["closed"], "the brain was left open until garbage collection"
+    await engine.shutdown()

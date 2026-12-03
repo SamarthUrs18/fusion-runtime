@@ -21,7 +21,7 @@ import sys
 import wave
 from pathlib import Path
 
-from fusion_runtime_core import BrainLLM, EngineSettings, TurnSettings, VoiceEngine
+from fusion_runtime_core import BargeInState, BrainLLM, EngineSettings, TurnSettings, VoiceEngine
 
 RECORDING = Path(__file__).resolve().parent.parent / "tests" / "fixtures" / "hello.wav"
 OUTPUT_RATE = 24000
@@ -40,7 +40,6 @@ async def brain(messages, turn):
     """
     if turn.replaces:
         print(f"  ({turn.turn_id} replaces {turn.replaces}: undo anything done for it)")
-
     heard = messages[-1].content.strip().rstrip(".?!")
     yield f"You said: {heard}."
     await asyncio.sleep(0.2)  # e.g. your agent thinking, or a model streaming from somewhere else
@@ -77,6 +76,29 @@ async def microphone(path: Path):
         await asyncio.sleep(0.02)
 
 
+class Speaker:
+    """Stands in for a sound card: plays at real time, so it is still playing after the engine has
+    handed over all the audio, and it can be stopped. What it played is what the user heard."""
+
+    def __init__(self, barge_in: BargeInState, rate: int):
+        self.barge_in, self.step = barge_in, int(rate * 0.02) * 2  # 20 ms
+        self.queued, self.played = bytearray(), bytearray()
+
+    def play(self, pcm: bytes):
+        self.queued.extend(pcm)
+
+    def flush(self):  # the user talked over her: what hasn't played yet is dropped
+        self.queued.clear()
+
+    async def run(self):
+        while True:
+            piece = bytes(self.queued[:self.step])
+            del self.queued[:self.step]
+            self.played.extend(piece)
+            self.barge_in.set_playing(bool(piece))  # so talking over the end of a reply stops it
+            await asyncio.sleep(0.02)
+
+
 def show(event):
     if event.get("type") == "transcript" and event.get("is_final"):
         print(f"  user:  {event['text']}")
@@ -93,13 +115,25 @@ async def main():
     )
     print(f"speech: {which}")
     await engine.initialize()
-    reply = bytearray()
+    barge_in = BargeInState()
+    speaker = Speaker(barge_in, OUTPUT_RATE)
+    playing = asyncio.create_task(speaker.run())
+
+    def on_event(event):
+        if event["type"] == "interrupted":
+            speaker.flush()
+        show(event)
+
     try:
         async for audio in engine.run_pipeline(microphone(recording), system_prompt="You are a helpful assistant.",
-                                               on_event=show):
-            reply.extend(audio)  # in an app: play it as it arrives
+                                               barge_in=barge_in, on_event=on_event):
+            speaker.play(audio)
+        while speaker.queued:  # let the end of the reply play
+            await asyncio.sleep(0.05)
     finally:
+        playing.cancel()
         await engine.shutdown()
+    reply = speaker.played
     with wave.open("brain_reply.wav", "wb") as out:
         out.setnchannels(1)
         out.setsampwidth(2)

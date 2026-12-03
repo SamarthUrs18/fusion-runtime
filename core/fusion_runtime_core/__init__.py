@@ -19,6 +19,7 @@ _EXPORTS = {
     "run_single_turn": "fusion_runtime_core.engine.orchestrator",
     "BrainLLM": "fusion_runtime_core.brain",
     "BrainTurn": "fusion_runtime_core.brain",
+    "BargeInState": "fusion_runtime_core.engine.barge_in",
     "EngineSettings": "fusion_runtime_core.config",
     "TurnSettings": "fusion_runtime_core.config",
     "VADSettings": "fusion_runtime_core.config",

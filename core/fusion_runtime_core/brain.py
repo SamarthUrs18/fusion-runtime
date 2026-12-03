@@ -32,9 +32,10 @@ paused, the agent was asked, and they carried on talking: that earlier turn is w
 `messages[-1]` now holds both parts of what they said. Anything the agent did or remembered for
 the `replaces` turn should be undone or ignored, or it acts twice.
 
-When the user interrupts, the engine stops asking for text and the generator is closed, so an
-agent written as `async for ... yield` stops there too (put cleanup in `finally`). What the agent
-does with its own tools is its business: the engine only hears the words.
+When the user interrupts, the engine stops asking for text and the generator is closed at once,
+even in the middle of a long wait, so an agent written as `async for ... yield` stops there too
+(put cleanup in `finally`). What the agent does with its own tools is its business: the engine
+only hears the words.
 """
 import asyncio
 import inspect

@@ -33,7 +33,7 @@ phone calls), install `fusion-runtime` instead. It is built on this package and 
 ## A conversation with your own agent
 
 ```python
-from fusion_runtime_core import BrainLLM, VoiceEngine
+from fusion_runtime_core import BargeInState, BrainLLM, VoiceEngine
 
 async def brain(messages):            # the system prompt, then the conversation so far
     async for piece in my_agent.stream(messages[-1].content):
@@ -41,15 +41,31 @@ async def brain(messages):            # the system prompt, then the conversation
 
 engine = VoiceEngine(stt=my_speech_to_text, llm=BrainLLM(brain), tts=my_text_to_speech)
 await engine.initialize()
-async for audio in engine.run_pipeline(microphone_chunks(), system_prompt="..."):
-    play(audio)                       # 16-bit mono PCM, 24 kHz by default
+
+barge_in = BargeInState()
+speaker.on_playing = barge_in.set_playing   # your speaker reports when it starts and stops
+
+def on_event(event):
+    if event["type"] == "interrupted":
+        speaker.flush()               # the user talked over her: stop playing, now
+
+async for audio in engine.run_pipeline(microphone_chunks(), system_prompt="...",
+                                       barge_in=barge_in, on_event=on_event):
+    speaker.play(audio)               # 16-bit mono PCM, 24 kHz by default
 ```
 
 `microphone_chunks()` yields 16-bit mono PCM at `EngineSettings.sample_rate` (16 kHz by
 default; other rates are resampled). The engine decides when the user has finished, sends what
-they said to your brain, speaks the reply as it streams, and stops speaking (and closes your
-brain's generator) when the user talks over it. Your agent keeps its own memory and tools. One
-engine serves several conversations at once; each `run_pipeline` call is one.
+they said to your brain, speaks the reply as it streams, and when the user talks over it, stops
+the reply and closes your brain's generator. An `async` brain stops even in the middle of a wait
+(thinking, or running a tool). Your agent keeps its own memory and tools. One engine serves
+several conversations at once; each `run_pipeline` call is one.
+
+**Playback.** A reply usually takes longer to say than to make, so it is still playing after the
+engine has handed over all its audio. For talking over that part to stop it, the engine has to
+know it's still playing: report it with `barge_in.set_playing(True / False)`. On an
+`{"type": "interrupted"}` event, drop the audio you haven't played yet.
+
 **Your agent's own state.** A brain can take a second argument, `turn`:
 
 ```python
@@ -64,7 +80,7 @@ async def brain(messages, turn):
 A plain `def` brain (or one that returns a plain iterator) runs on worker threads, so a blocking
 call in it doesn't stall the engine: other conversations, and listening in this one, carry on.
 But a thread can't be stopped from outside: when the user cuts in, the call (or the piece being
-made) runs to its end before the brain is closed.
+made) runs to its end before the brain is closed. For a brain that stops mid-wait, use `async def`.
 
 Speech-to-text and text-to-speech plug in through `fusion_runtime_core.contract.STTRuntime` and
 `TTSRuntime`. fusion-runtime's Whisper and Kokoro are such runtimes, and
