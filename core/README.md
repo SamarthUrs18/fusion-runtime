@@ -45,10 +45,11 @@ async for audio in engine.run_pipeline(microphone_chunks(), system_prompt="...")
     play(audio)                       # 16-bit mono PCM, 24 kHz by default
 ```
 
-`microphone_chunks()` yields 16 kHz mono 16-bit PCM. The engine decides when the user has
-finished, sends what they said to your brain, speaks the reply as it streams, and stops speaking
-(and closes your brain's generator) when the user talks over it. Your agent keeps its own memory
-and tools. One engine serves several conversations at once; each `run_pipeline` call is one.
+`microphone_chunks()` yields 16-bit mono PCM at `EngineSettings.sample_rate` (16 kHz by
+default; other rates are resampled). The engine decides when the user has finished, sends what
+they said to your brain, speaks the reply as it streams, and stops speaking (and closes your
+brain's generator) when the user talks over it. Your agent keeps its own memory and tools. One
+engine serves several conversations at once; each `run_pipeline` call is one.
 
 Speech-to-text and text-to-speech plug in through `fusion_runtime_core.contract.STTRuntime` and
 `TTSRuntime`. fusion-runtime's Whisper and Kokoro are such runtimes, and

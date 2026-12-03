@@ -36,6 +36,9 @@ from fusion_runtime_core.tools import Tool, ToolResult
 from fusion_runtime_core.vad import TurnState, VADBase
 from fusion_runtime_core.vad.silero import SileroVAD
 
+# Voice detection and speech to text work on 16 kHz audio; other microphone rates are resampled.
+SPEECH_RATE = 16_000
+
 # Silence after which the user's last words are transcribed, ahead of the turn ending
 FINALIZE_AFTER_SILENCE_MS = 150
 
@@ -129,8 +132,15 @@ class VoiceEngine:
                        uses_audio=detector.uses_audio, uses_history=detector.uses_history,
                        runtime=getattr(detector.spec, "runtime", None), model=getattr(detector.spec, "model", None) or None)
 
+    def _mic_rate(self) -> int:
+        """Sample rate of the microphone audio given to run_pipeline (EngineSettings.sample_rate)."""
+        return int(getattr(self.config, "sample_rate", SPEECH_RATE) or SPEECH_RATE)
+
     async def initialize(self):
         """Load and warm up all models, reporting each one's load time."""
+        rate = getattr(self.config, "sample_rate", SPEECH_RATE)
+        if not isinstance(rate, int) or isinstance(rate, bool) or not 8_000 <= rate <= 192_000:
+            raise ValueError(f"sample_rate is the microphone's rate in Hz (8000 to 192000), not {rate!r}")
         started = time.perf_counter()
         telemetry.emit("models.loading", stage="server")
         await asyncio.gather(self._load_runtime("stt"), self._load_runtime("llm"), self._load_runtime("tts"),
@@ -192,6 +202,9 @@ class VoiceEngine:
         greeting — said as soon as the pipeline starts, before the caller speaks.
         greeting_interruptible — False: talking over the greeting doesn't stop it.
 
+        audio_stream — the microphone: 16-bit mono PCM at the configured sample_rate (16 kHz
+        by default; anything else is resampled to 16 kHz).
+
         on_event(dict) — optional callback receiving live events:
           {"type": "transcript", "text": ..., "is_final": bool}
           {"type": "response", "text": <chunk so far>}
@@ -232,6 +245,9 @@ class VoiceEngine:
         # returns, so it can't itself notice an interruption arriving).
         main_q: asyncio.Queue = asyncio.Queue()
         watch_q: asyncio.Queue = asyncio.Queue()
+        mic_rate = self._mic_rate()
+        if mic_rate != SPEECH_RATE:  # everything below works at 16 kHz
+            audio_stream = _resampled(audio_stream, mic_rate)
         tee_task = asyncio.create_task(self._tee_audio(audio_stream, [main_q, watch_q], trace))
         watcher_task = asyncio.create_task(
             self._barge_in_watcher(self._drain(watch_q), barge_in, emit, trace)
@@ -1512,6 +1528,24 @@ class VoiceEngine:
                     yield pcm
             finally:
                 await stream.aclose()
+
+
+async def _resampled(chunks: AsyncIterator[bytes], rate: int) -> AsyncIterator[bytes]:
+    """16-bit mono PCM at `rate` as 16-bit mono PCM at 16 kHz."""
+    import numpy as np
+
+    from fusion_runtime_core.audio.echo_canceller import StreamingResampler
+
+    resampler = StreamingResampler(rate, SPEECH_RATE)
+    carry = b""  # an odd byte waits for its other half
+    async for chunk in chunks:
+        chunk, carry = carry + chunk, b""
+        if len(chunk) % 2:
+            chunk, carry = chunk[:-1], chunk[-1:]
+        samples = np.frombuffer(chunk, dtype=np.int16).astype(np.float32) / 32768.0
+        out = resampler.process(samples)
+        if len(out):
+            yield (np.clip(out, -1.0, 1.0) * 32767.0).astype(np.int16).tobytes()
 
 
 def _model_label(resolved) -> str:

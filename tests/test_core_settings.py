@@ -32,7 +32,7 @@ def test_turn_settings_match():
 
 
 def test_vad_settings_match():
-    _check(VADSettings, VADConfig, core_only=("sample_rate",))
+    _check(VADSettings, VADConfig)
 
 
 def test_engine_settings_sample_rate_matches():

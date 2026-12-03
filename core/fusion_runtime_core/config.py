@@ -21,7 +21,6 @@ class VADSettings:
     min_silence_ms: int = 100
     min_speech_ms: int = 250
     pre_roll_ms: int = 256  # audio kept from just before speech starts, so first sounds aren't lost
-    sample_rate: int = 16000
 
 
 @dataclass
@@ -56,5 +55,7 @@ class EngineSettings:
 
     vad: VADSettings = field(default_factory=VADSettings)
     turn_detection: TurnSettings = field(default_factory=TurnSettings)
-    sample_rate: int = 16000  # microphone audio: 16-bit mono PCM at this rate
+    # Microphone audio given to run_pipeline: 16-bit mono PCM at this rate. Voice detection and
+    # speech to text work at 16 kHz, so any other rate is resampled; it's checked at initialize().
+    sample_rate: int = 16000
     output_sample_rate: int = 24000  # what run_pipeline yields: 16-bit mono PCM at this rate
