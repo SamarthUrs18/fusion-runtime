@@ -274,7 +274,9 @@ have working defaults — see the docs.
 ## What leaves your server
 
 onnxruntime, which runs Kokoro and voice detection, has Microsoft usage telemetry built in; fusion
-turns it off. To turn it back on, set `ORT_DISABLE_TELEMETRY=0` before starting fusion.
+turns it off. To turn it back on, set `ORT_DISABLE_TELEMETRY=0` before starting fusion. If your own
+code imports onnxruntime before fusion, set `ORT_DISABLE_TELEMETRY=1` yourself: onnxruntime reads
+it only once, when it's imported (fusion warns when this happens).
 
 ## Performance
 

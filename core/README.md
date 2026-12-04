@@ -7,7 +7,9 @@
 detection, turn taking, interruptions, echo cancellation and speaking early. No torch and no
 speech models. It needs only numpy and onnxruntime, so it fits inside a desktop app or an
 existing agent. Importing it turns off onnxruntime's built-in Microsoft usage telemetry; to
-keep that on, set `ORT_DISABLE_TELEMETRY=0` before the import.
+keep that on, set `ORT_DISABLE_TELEMETRY=0` before the import. If your app imports onnxruntime
+before this package, set `ORT_DISABLE_TELEMETRY=1` yourself: onnxruntime reads it only once, when
+it's imported (you'll get a warning when this happens).
 
 ```bash
 pip install fusion-runtime-core
