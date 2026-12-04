@@ -283,7 +283,7 @@ class VoiceEngine:
             )
 
             # Stage 3: TTS Streaming (consumes LLM tokens)
-            tts_stream = self._tts_stage(llm_stream, trace)
+            tts_stream = self._tts_stage(llm_stream, trace, barge_in)
 
             # Yield audio chunks
             async for audio_chunk in tts_stream:
@@ -1589,20 +1589,39 @@ class VoiceEngine:
         self,
         llm_stream: AsyncIterator[str],
         trace: Optional[SessionTrace] = None,
+        barge_in: Optional[BargeInState] = None,
     ) -> AsyncIterator[bytes]:
-        """Speak the reply sentence by sentence as the LLM streams it."""
+        """Speak the reply sentence by sentence as the LLM streams it.
+
+        Once the user has talked over a reply, nothing more of it is spoken: not the sentence
+        being synthesized when they cut in (on a CPU that takes a second or two, and it used to
+        go out after the "interrupted" event, so the caller heard the old answer anyway), and not
+        the sentences after it. The next reply resets `barge_in.fired`.
+        """
         first_chunk = True
         output_rate = self._output_rate()
         tts_scheduler = self.scheduler("tts")
         session_id = trace.session_id if trace is not None else None
 
+        def cut_off() -> bool:
+            if barge_in is None or not barge_in.fired:
+                return False
+            turn = trace.responding if trace is not None else None
+            if turn is not None and "tts_cut_off" not in turn.marks:
+                turn.mark("tts_cut_off")
+                trace.event("tts.cut_off", turn=turn, level="debug", stage="tts",
+                            hint="the user talked over this reply, so the rest of it isn't spoken")
+            return True
+
         prerendered = self.__dict__.get("_prerendered", {})
         async for segment in speakable_segments(llm_stream):
-            if not segment.strip():
+            if not segment.strip() or cut_off():
                 continue
             ready = prerendered.get(self._tts_key(segment))
             if ready is not None:  # said before the call started (the greeting): no synthesis, no wait
                 for pcm in ready:
+                    if cut_off():
+                        break
                     yield pcm
                 continue
             request = self._tts_request(segment, session_id)
@@ -1634,6 +1653,8 @@ class VoiceEngine:
                         else:
                             trace.event("tts.chunk", turn=turn, level="debug", stage="tts", duration_ms=synth_ms,
                                         audio_ms=round(audio_s * 1000))
+                    if cut_off():  # finished after the user cut in: theirs is the floor now
+                        break
                     if first_chunk:
                         first_chunk = False
                     yield pcm

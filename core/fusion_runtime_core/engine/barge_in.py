@@ -44,6 +44,11 @@ class BargeInState:
         return (self.generating or self.playing) and not self._fired
 
     @property
+    def fired(self) -> bool:
+        """The user talked over the reply being made now. Reset when the next reply starts."""
+        return self._fired
+
+    @property
     def can_interrupt(self) -> bool:
         return self.speaking and not self.protected
 

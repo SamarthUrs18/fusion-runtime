@@ -219,6 +219,51 @@ async def test_a_brain_that_is_still_thinking_stops_when_the_user_talks_over_it(
     assert closed - interrupted < 0.5, "the brain was left thinking after the user cut in"
 
 
+
+class _SlowTTS(FakeTTSRuntime):
+    """Speech that takes a while to make, like Kokoro on a laptop CPU."""
+
+    async def synthesize(self, request):
+        await asyncio.sleep(1.5)
+        async for chunk in super().synthesize(request):
+            yield chunk
+
+
+async def test_a_sentence_still_being_synthesized_when_the_user_cuts_in_is_never_sent():
+    """The reply's text was ready, its first sentence was being turned into speech, and the user
+    talked over it. That sentence used to go out after "interrupted", so they heard the old
+    answer anyway (found on a CPU Mac, 5 Dec 2026)."""
+    log = []
+
+    async def brain(messages):
+        yield "This is the answer to what you asked first. "
+        yield "It has a second sentence too."
+
+    engine = VoiceEngine(
+        EngineSettings(turn_detection=TurnSettings(min_silence_ms=400)),
+        stt=FakeSTTRuntime(fake_spec("stt", step_s=0)),
+        llm=BrainLLM(brain),
+        tts=_SlowTTS(fake_spec("tts", step_s=0, sample_rate=16000)),
+    )
+
+    def on_event(e):
+        if e["type"] == "interrupted" or (e["type"] == "transcript" and e.get("is_final")):
+            log.append((time.monotonic(), e["type"]))
+
+    await engine.initialize()
+    try:
+        async for _ in engine.run_pipeline(_mic(SPEECH + _silence(0.9) + SPEECH + _silence(4.0)), system_prompt="s",
+                                           on_event=on_event):
+            log.append((time.monotonic(), "audio"))
+    finally:
+        await engine.shutdown()
+    kinds = [kind for _, kind in log]
+    assert "interrupted" in kinds
+    cut = kinds.index("interrupted")
+    next_turn = kinds.index("transcript", cut) if "transcript" in kinds[cut:] else len(kinds)
+    assert "audio" not in kinds[cut:next_turn], f"the interrupted reply was still spoken: {kinds}"
+    assert "audio" in kinds[next_turn:], "the next turn should be answered"
+
 # ---- what an agent holds across its pieces stays its own -------------------------------------
 
 def _anyio():
