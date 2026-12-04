@@ -271,6 +271,11 @@ neither a secret nor a header.
 Concurrency caps, message and audio limits, idle timeouts, origin allowlists and proxy trust all
 have working defaults — see the docs.
 
+## What leaves your server
+
+onnxruntime, which runs Kokoro and voice detection, has Microsoft usage telemetry built in; fusion
+turns it off. To turn it back on, set `ORT_DISABLE_TELEMETRY=0` before starting fusion.
+
 ## Performance
 
 Measured, not estimated. The production profile as it ships — RTX 3090, Qwen 7B q4 + Whisper

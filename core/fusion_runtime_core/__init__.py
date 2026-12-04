@@ -7,6 +7,11 @@ brain. The full `fusion-runtime` package (models, server, phone calls, CLI) is b
 from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 
+from fusion_runtime_core._onnxruntime import keep_onnxruntime_telemetry_off
+
+# Before anything imports onnxruntime (voice detection, Kokoro): its usage uploader stays off.
+keep_onnxruntime_telemetry_off()
+
 try:
     __version__ = _package_version("fusion-runtime-core")
 except PackageNotFoundError:  # source checkout that was never pip-installed

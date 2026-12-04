@@ -6,6 +6,12 @@ from importlib.metadata import PackageNotFoundError
 from importlib.metadata import version as _package_version
 from typing import TYPE_CHECKING
 
+# onnxruntime's usage uploader stays off (see fusion_runtime_core._onnxruntime): done here too, so
+# it happens before kokoro-onnx or faster-whisper import onnxruntime, whatever is imported first.
+from fusion_runtime_core._onnxruntime import keep_onnxruntime_telemetry_off
+
+keep_onnxruntime_telemetry_off()
+
 try:
     __version__ = _package_version("fusion-runtime")  # the one real version lives in pyproject.toml
 except PackageNotFoundError:  # source checkout that was never pip-installed

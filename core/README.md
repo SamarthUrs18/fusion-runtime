@@ -6,7 +6,8 @@
 [fusion-runtime](https://github.com/SamarthUrs18/fusion-runtime), as its own small package: voice
 detection, turn taking, interruptions, echo cancellation and speaking early. No torch and no
 speech models. It needs only numpy and onnxruntime, so it fits inside a desktop app or an
-existing agent.
+existing agent. Importing it turns off onnxruntime's built-in Microsoft usage telemetry; to
+keep that on, set `ORT_DISABLE_TELEMETRY=0` before the import.
 
 ```bash
 pip install fusion-runtime-core
