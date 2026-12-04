@@ -8,7 +8,14 @@ from typing import List, Literal, Optional
 import httpx
 import pytest
 from fusion_runtime.config import PipelineConfig
-from fusion_runtime.contract import LLMChunk, LLMRequest, Message, ModelSpec, ToolCall
+from fusion_runtime.contract import (
+    LLMChunk,
+    LLMRequest,
+    Message,
+    ModelSpec,
+    RuntimeFailure,
+    ToolCall,
+)
 from fusion_runtime.engine import PipelineOrchestrator
 from fusion_runtime.engine.barge_in import BargeInState
 from fusion_runtime.engine.conversation import Conversation
@@ -471,3 +478,52 @@ async def test_a_call_cut_off_before_its_result_keeps_only_the_words():
     # An unanswered call would be rejected by the server on the next turn, so only the words remain
     assert [(m.role, m.content, m.tool_calls) for m in conversation.history] == [
         ("user", "check it", ()), ("assistant", "Let me check.", ())]
+
+
+class FailsAfterTheTool(ScriptedLLM):
+    """Asks for the tool, then fails on the round after it ran; asked again, it answers from the
+    history when the history shows the tool already ran, as a model reading its context would."""
+
+    async def generate(self, request):
+        self.requests.append(request)
+        if len(self.requests) == 2:
+            raise RuntimeFailure("model server returned 503")
+        if any(m.role == "tool" for m in request.messages):
+            yield LLMChunk(text="Yes, it's already looked up.", finish_reason="stop")
+        else:
+            yield calls("lookup")
+
+
+async def test_a_turn_that_fails_after_a_tool_ran_keeps_the_tool_in_the_history():
+    # Review, 4 Dec: a booking tool ran, the model's next round failed (503), the caller asked
+    # again, and with nothing in the history the model booked a second table.
+    log, events = [], []
+    llm = FailsAfterTheTool()
+    orch = orchestrator(llm)
+    conversation = Conversation("sys")
+    for text in ("where is 1042", "did that work?"):
+        [t async for t in orch._llm_stage(one_turn(text), "sys", emit=events.append,
+                                          conversation=conversation, tools=order_tools(log))]
+
+    assert [e["code"] for e in events if e["type"] == "error"] == ["runtime_failure"]
+    asked_again = llm.requests[2].messages
+    assert [m.role for m in asked_again] == ["system", "user", "assistant", "tool", "user"]
+    assert asked_again[1].content == "where is 1042" and asked_again[2].tool_calls[0].name == "lookup"
+    assert asked_again[-1].content == "did that work?"  # their own words, not merged with the failed turn's
+    assert log == ["lookup"], "the tool ran twice"
+
+
+async def test_a_turn_that_fails_before_any_tool_ran_leaves_nothing_behind():
+    class FailsFirst(ScriptedLLM):
+        async def generate(self, request):
+            self.requests.append(request)
+            if len(self.requests) == 1:
+                raise RuntimeFailure("model server returned 503")
+            yield LLMChunk(text="Here you go.", finish_reason="stop")
+
+    llm = FailsFirst()
+    orch = orchestrator(llm)
+    conversation = Conversation("sys")
+    for text in ("where is 1042", "where is 1043"):
+        [t async for t in orch._llm_stage(one_turn(text), "sys", conversation=conversation, tools=order_tools([]))]
+    assert [(m.role, m.content) for m in llm.requests[1].messages[1:]] == [("user", "where is 1043")]

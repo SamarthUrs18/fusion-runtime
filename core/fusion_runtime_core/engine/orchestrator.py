@@ -1129,156 +1129,164 @@ class VoiceEngine:
             # One round per model reply. A reply that asks for tools gets them run and the results
             # sent back, and the model answers again; the last round is offered no tools, so the
             # caller always hears an answer instead of a loop of calls.
-            for tool_round in range(max_tool_rounds + 1):
-                offered = tool_specs if tool_round < max_tool_rounds else ()
-                round_text = ""
-                tool_calls: tuple = ()
-                # A new turn has nothing buffered to play, so it's due now. Playback-aware
-                # scheduling will move this deadline as the call's unplayed audio changes.
-                request = LLMRequest(
-                    messages=messages,
-                    max_tokens=getattr(llm_config, "max_tokens", 512),
-                    temperature=getattr(llm_config, "temperature", 0.7),
-                    top_p=getattr(llm_config, "top_p", 0.9),
-                    session_id=trace.session_id if trace is not None else None,
-                    deadline=time.monotonic(),
-                    language=turn_language(),
-                    tools=offered,
-                    turn_id=turn_id,
-                    replaces_turn=replaces,
-                )
-                async with llm_scheduler.slot(request) as slot:
-                    if turn is not None:
-                        turn.add("llm_queue_ms", slot.wait_ms)
-                        if slot.queued_ahead:
-                            trace.event("llm.queued", turn=turn, stage="llm", duration_ms=slot.wait_ms,
-                                        queued_ahead=slot.queued_ahead)
-                    # The reply is read by one task of its own, a piece at a time as this loop
-                    # asks: so an interruption can stop a brain that is thinking (or running a
-                    # tool) without waiting for its next word, while everything the brain holds
-                    # across its pieces (a time limit, a task group) stays in that one task.
-                    stream = _Reader(self.llm.generate(request))
-                    stop_wait = (asyncio.ensure_future(barge_in.interrupted.wait())
-                                 if barge_in is not None else None)
-                    try:
-                        while True:
-                            waited_from = time.monotonic()
-                            llm_result = None
-                            try:
-                                piece = stream.next()
-                                waits = {piece} if stop_wait is None else {piece, stop_wait}
-                                await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
-                                if piece.done():
-                                    llm_result = piece.result()
-                                    if llm_result is _END_OF_STREAM:
-                                        break
-                                else:  # interrupted while waiting: stop the request now
-                                    request.cancel.cancel("interrupted")
-                                    await stream.stop()
-                            except Exception as e:
-                                raise tag_stage(e, "llm")
-                            if llm_result is not None and turn is not None and not first_token and measure_decode:
-                                # Time actually spent waiting on the model for this token. Wall-clock
-                                # time would also count TTS synthesis, since the LLM only decodes
-                                # when the pipeline asks for the next token.
-                                turn.add("llm_decode_ms", (time.monotonic() - waited_from) * 1000)
-                            if barge_in is not None and barge_in.interrupted.is_set():
-                                # The watcher caught real user speech starting while we
-                                # were mid-reply — stop forwarding further tokens for
-                                # this turn right away. The "interrupted" emit already
-                                # went out from the watcher itself, not from here, so
-                                # the client hears about it as early as possible.
-                                barge_in.interrupted.clear()
-                                finish_reason = "interrupted"
-                                if turn is not None:
-                                    turn.mark("llm_stopped")
-                                    trace.event("llm.stopped", turn=turn, stage="llm", reason="barge_in",
-                                                stop_ms=turn.between_ms("barge_in_fired", "llm_stopped"))
-                                await stream.aclose()
-                                if emit:
-                                    # A normal reply only gets printed client-side on
-                                    # its is_final event — without this, a cut-off
-                                    # reply would vanish from the transcript entirely
-                                    # (its audio played partially, but nothing shown).
+            try:
+                for tool_round in range(max_tool_rounds + 1):
+                    offered = tool_specs if tool_round < max_tool_rounds else ()
+                    round_text = ""
+                    tool_calls: tuple = ()
+                    # A new turn has nothing buffered to play, so it's due now. Playback-aware
+                    # scheduling will move this deadline as the call's unplayed audio changes.
+                    request = LLMRequest(
+                        messages=messages,
+                        max_tokens=getattr(llm_config, "max_tokens", 512),
+                        temperature=getattr(llm_config, "temperature", 0.7),
+                        top_p=getattr(llm_config, "top_p", 0.9),
+                        session_id=trace.session_id if trace is not None else None,
+                        deadline=time.monotonic(),
+                        language=turn_language(),
+                        tools=offered,
+                        turn_id=turn_id,
+                        replaces_turn=replaces,
+                    )
+                    async with llm_scheduler.slot(request) as slot:
+                        if turn is not None:
+                            turn.add("llm_queue_ms", slot.wait_ms)
+                            if slot.queued_ahead:
+                                trace.event("llm.queued", turn=turn, stage="llm", duration_ms=slot.wait_ms,
+                                            queued_ahead=slot.queued_ahead)
+                        # The reply is read by one task of its own, a piece at a time as this loop
+                        # asks: so an interruption can stop a brain that is thinking (or running a
+                        # tool) without waiting for its next word, while everything the brain holds
+                        # across its pieces (a time limit, a task group) stays in that one task.
+                        stream = _Reader(self.llm.generate(request))
+                        stop_wait = (asyncio.ensure_future(barge_in.interrupted.wait())
+                                     if barge_in is not None else None)
+                        try:
+                            while True:
+                                waited_from = time.monotonic()
+                                llm_result = None
+                                try:
+                                    piece = stream.next()
+                                    waits = {piece} if stop_wait is None else {piece, stop_wait}
+                                    await asyncio.wait(waits, return_when=asyncio.FIRST_COMPLETED)
+                                    if piece.done():
+                                        llm_result = piece.result()
+                                        if llm_result is _END_OF_STREAM:
+                                            break
+                                    else:  # interrupted while waiting: stop the request now
+                                        request.cancel.cancel("interrupted")
+                                        await stream.stop()
+                                except Exception as e:
+                                    raise tag_stage(e, "llm")
+                                if llm_result is not None and turn is not None and not first_token and measure_decode:
+                                    # Time actually spent waiting on the model for this token. Wall-clock
+                                    # time would also count TTS synthesis, since the LLM only decodes
+                                    # when the pipeline asks for the next token.
+                                    turn.add("llm_decode_ms", (time.monotonic() - waited_from) * 1000)
+                                if barge_in is not None and barge_in.interrupted.is_set():
+                                    # The watcher caught real user speech starting while we
+                                    # were mid-reply — stop forwarding further tokens for
+                                    # this turn right away. The "interrupted" emit already
+                                    # went out from the watcher itself, not from here, so
+                                    # the client hears about it as early as possible.
+                                    barge_in.interrupted.clear()
+                                    finish_reason = "interrupted"
+                                    if turn is not None:
+                                        turn.mark("llm_stopped")
+                                        trace.event("llm.stopped", turn=turn, stage="llm", reason="barge_in",
+                                                    stop_ms=turn.between_ms("barge_in_fired", "llm_stopped"))
+                                    await stream.aclose()
+                                    if emit:
+                                        # A normal reply only gets printed client-side on
+                                        # its is_final event — without this, a cut-off
+                                        # reply would vanish from the transcript entirely
+                                        # (its audio played partially, but nothing shown).
+                                        emit({
+                                            "type": "response",
+                                            "text": response_buffer,
+                                            "is_final": True,
+                                            "interrupted": True,
+                                        })
+                                    yield REPLY_CUT_OFF  # drop words already generated but not yet spoken
+                                    break
+
+                                if first_token:
+                                    first_token = False
+                                    if turn is not None:
+                                        turn.mark("llm_first_token")
+                                        trace.event("llm.first_token", turn=turn, stage="llm",
+                                                    duration_ms=turn.between_ms("llm_request", "llm_first_token"), **llm_labels)
+
+                                if llm_result.tool_calls:
+                                    tool_calls = tuple(llm_result.tool_calls)
+                                # Asking for tools ends this round, not the reply: the answer comes after them
+                                is_final = llm_result.finish_reason is not None and not (offered and tool_calls)
+                                if llm_result.finish_reason is not None:
+                                    finish_reason = llm_result.finish_reason
+
+                                if llm_result.text:
+                                    round_text += llm_result.text
+                                    response_buffer += llm_result.text
+                                    if turn is not None:
+                                        turn.add("llm_tokens")
+
+                                # The terminal chunk from most providers carries no text
+                                # (text="", is_final=True) — it must still be emitted, or
+                                # the client's "is_final" completion event never arrives
+                                # and nothing ever gets printed even though TTS already
+                                # spoke the reply.
+                                if emit and (llm_result.text or is_final):
                                     emit({
                                         "type": "response",
                                         "text": response_buffer,
-                                        "is_final": True,
-                                        "interrupted": True,
+                                        "is_final": is_final,
                                     })
-                                yield REPLY_CUT_OFF  # drop words already generated but not yet spoken
-                                break
 
-                            if first_token:
-                                first_token = False
-                                if turn is not None:
-                                    turn.mark("llm_first_token")
-                                    trace.event("llm.first_token", turn=turn, stage="llm",
-                                                duration_ms=turn.between_ms("llm_request", "llm_first_token"), **llm_labels)
+                                if llm_result.text:
+                                    yield llm_result.text
+                                if llm_result.finish_reason is not None:
+                                    # Lets TTS speak the last sentence now, while this turn is still open,
+                                    # instead of waiting for a token after the final full stop that never comes.
+                                    # Before a tool call, that's the "Let me check" the caller hears while it runs.
+                                    yield END_OF_REPLY
+                        finally:
+                            if stop_wait is not None:
+                                stop_wait.cancel()
+                            # Closed here, not whenever it's garbage collected: a brain's own cleanup
+                            # (its `finally`) runs as soon as the reply ends, is cut off or the call does.
+                            await stream.aclose()
 
-                            if llm_result.tool_calls:
-                                tool_calls = tuple(llm_result.tool_calls)
-                            # Asking for tools ends this round, not the reply: the answer comes after them
-                            is_final = llm_result.finish_reason is not None and not (offered and tool_calls)
-                            if llm_result.finish_reason is not None:
-                                finish_reason = llm_result.finish_reason
-
-                            if llm_result.text:
-                                round_text += llm_result.text
-                                response_buffer += llm_result.text
-                                if turn is not None:
-                                    turn.add("llm_tokens")
-
-                            # The terminal chunk from most providers carries no text
-                            # (text="", is_final=True) — it must still be emitted, or
-                            # the client's "is_final" completion event never arrives
-                            # and nothing ever gets printed even though TTS already
-                            # spoke the reply.
-                            if emit and (llm_result.text or is_final):
-                                emit({
-                                    "type": "response",
-                                    "text": response_buffer,
-                                    "is_final": is_final,
-                                })
-
-                            if llm_result.text:
-                                yield llm_result.text
-                            if llm_result.finish_reason is not None:
-                                # Lets TTS speak the last sentence now, while this turn is still open,
-                                # instead of waiting for a token after the final full stop that never comes.
-                                # Before a tool call, that's the "Let me check" the caller hears while it runs.
-                                yield END_OF_REPLY
-                    finally:
-                        if stop_wait is not None:
-                            stop_wait.cancel()
-                        # Closed here, not whenever it's garbage collected: a brain's own cleanup
-                        # (its `finally`) runs as soon as the reply ends, is cut off or the call does.
-                        await stream.aclose()
-
-                if finish_reason == "interrupted" or not (offered and tool_calls):
-                    break
-                if response_buffer and not response_buffer.endswith((" ", "\n")):
-                    response_buffer += " "  # the reply continues after the tools, as a new sentence
-                asked = Message(role="assistant", content=round_text, tool_calls=tool_calls)
-                messages = [*messages, asked]
-                results, cut_off = await self._run_tools(tool_calls, tools_by_name, barge_in, trace, turn)
-                if results is not None:
-                    answered = [Message(role="tool", content=result.content, name=call.name, tool_call_id=call.id)
-                                for call, result in zip(tool_calls, results, strict=True)]
-                    messages = [*messages, *answered]
-                    steps += [asked, *answered]
-                if cut_off:
-                    # The caller talked over the wait: drop the answer that was coming. A lookup that
-                    # finished stays in the conversation, so their next question is answered with it
-                    # instead of a guess; one that didn't is gone, as if never asked.
-                    finish_reason = "interrupted"
-                    answer_dropped = results is not None  # the lookup's words already sit in `asked`
-                    if emit:
-                        emit({"type": "response", "text": response_buffer.strip(), "is_final": True,
-                              "interrupted": True})
-                    yield REPLY_CUT_OFF
-                    break
-                finish_reason = None
+                    if finish_reason == "interrupted" or not (offered and tool_calls):
+                        break
+                    if response_buffer and not response_buffer.endswith((" ", "\n")):
+                        response_buffer += " "  # the reply continues after the tools, as a new sentence
+                    asked = Message(role="assistant", content=round_text, tool_calls=tool_calls)
+                    messages = [*messages, asked]
+                    results, cut_off = await self._run_tools(tool_calls, tools_by_name, barge_in, trace, turn)
+                    if results is not None:
+                        answered = [Message(role="tool", content=result.content, name=call.name, tool_call_id=call.id)
+                                    for call, result in zip(tool_calls, results, strict=True)]
+                        messages = [*messages, *answered]
+                        steps += [asked, *answered]
+                    if cut_off:
+                        # The caller talked over the wait: drop the answer that was coming. A lookup that
+                        # finished stays in the conversation, so their next question is answered with it
+                        # instead of a guess; one that didn't is gone, as if never asked.
+                        finish_reason = "interrupted"
+                        answer_dropped = results is not None  # the lookup's words already sit in `asked`
+                        if emit:
+                            emit({"type": "response", "text": response_buffer.strip(), "is_final": True,
+                                  "interrupted": True})
+                        yield REPLY_CUT_OFF
+                        break
+                    finish_reason = None
+            except Exception:
+                # The turn failed (maybe_process_turn reports it). Tools that already ran stay in
+                # the history, as they do when the caller cuts in: otherwise the model sees no
+                # record of them when the caller asks again, and a booking is made twice.
+                if steps:
+                    conversation.add_turn(transcript, "", steps=steps)
+                raise
             response_buffer = response_buffer.strip()
             if barge_in is not None:
                 barge_in.mark_idle()
@@ -1315,7 +1323,8 @@ class VoiceEngine:
 
         def turn_failed(e: Exception) -> None:
             """One failed turn (the brain or the model raised): report it and keep listening. Its
-            words aren't kept or carried into the next turn: the user just asks again."""
+            words aren't carried into the next turn: the user just asks again. Tools that already
+            ran are kept, with the words that asked for them (process_turn stores them)."""
             turn_cleared()
             conversation.forget_carried()
             info = describe_error(e, getattr(e, STAGE_ATTR, None) or "llm")
