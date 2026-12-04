@@ -52,7 +52,25 @@ from fusion_runtime.telemetry import (
 )
 from fusion_runtime.transport import BrowserLink, Link
 
-app = FastAPI(title="fusion-runtime", version=__version__)
+
+def _fastapi_options() -> dict:
+    """FastAPI's own OpenTelemetry instrumentation, off.
+
+    Newer FastAPI (0.16x) instruments every request with OpenTelemetry. With
+    opentelemetry-api 1.46, which moved the logs API, its check misreads the
+    unconfigured default as configured and every request failed with a 500
+    (`get_logger() takes 1 positional argument`): a fresh `pip install` got a server
+    that answered nothing. fusion reports through its own telemetry (events,
+    /metrics), so FastAPI's is switched off. Older FastAPI has no such option.
+    """
+    import inspect
+
+    if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
+        return {"telemetry": {"tracing": False, "metrics": False, "logs": False}}
+    return {}
+
+
+app = FastAPI(title="fusion-runtime", version=__version__, **_fastapi_options())
 
 # Global orchestrator (single worker)
 orchestrator: Optional[PipelineOrchestrator] = None

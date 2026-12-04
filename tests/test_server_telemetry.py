@@ -237,3 +237,15 @@ def test_one_failed_turn_keeps_the_browser_session_open(monkeypatch, events):
         assert len(asked) == 2
         assert wait_for(lambda: events.named("session.end"))
         assert events.named("session.end")[0].attrs["reason"] == "client_disconnected"
+
+
+def test_fastapis_own_opentelemetry_is_off():
+    # Newer FastAPI instruments every request with OpenTelemetry; with opentelemetry-api 1.46
+    # that failed every request with a 500. fusion reports through its own telemetry.
+    import inspect
+
+    from fastapi import FastAPI
+
+    if "telemetry" not in inspect.signature(FastAPI.__init__).parameters:
+        pytest.skip("this FastAPI has no built-in telemetry")
+    assert not server.app._native_telemetry.enabled()
