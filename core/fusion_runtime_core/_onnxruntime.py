@@ -19,5 +19,11 @@ VARIABLE = "ORT_DISABLE_TELEMETRY"
 
 
 def keep_onnxruntime_telemetry_off() -> None:
-    """Default ORT_DISABLE_TELEMETRY to 1; a value someone set themselves is left alone."""
-    os.environ.setdefault(VARIABLE, "1")
+    """Default ORT_DISABLE_TELEMETRY to 1; a value someone set themselves is left alone.
+
+    A blank value counts as not set: onnxruntime reads blank as "not disabled", and a blank line
+    in a deployment's environment (`ORT_DISABLE_TELEMETRY=` in a compose env_file, say) must not
+    switch the uploader on. Only an explicit 0 or false does.
+    """
+    if not os.environ.get(VARIABLE, "").strip():
+        os.environ[VARIABLE] = "1"

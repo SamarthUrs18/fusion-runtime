@@ -30,3 +30,9 @@ def test_importing_turns_onnxruntime_telemetry_off():
 
 def test_a_value_the_user_set_is_kept():
     assert _run("0") == "0"
+
+
+def test_a_blank_value_keeps_it_off():
+    # A blank line in a deployment's environment isn't a choice to turn it on.
+    assert _run("") == "1"
+    assert _run("  ") == "1"
