@@ -48,6 +48,7 @@ MAX_SESSIONS="${MAX_SESSIONS:-20}"              # the server's default is 4, too
 ORT_CUDA_INDEX="https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/onnxruntime-cuda-12/pypi/simple/"
 
 export FUSION_MODEL_DIR="${FUSION_MODEL_DIR:-$WORKSPACE/models}"
+export ORT_DISABLE_TELEMETRY="${ORT_DISABLE_TELEMETRY:-1}"  # onnxruntime's Microsoft usage telemetry off; blank counts as off
 # Always ours: Runpod's templates set HF_HOME to /workspace, which may be a volume that can't
 # hold Hugging Face's cache (it uses symlinks), and the model then fails after a 5 GB download.
 export HF_HOME="$WORKSPACE/hf"

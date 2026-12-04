@@ -13,10 +13,13 @@
 
 FROM python:3.11-slim AS runtime
 
+# ORT_DISABLE_TELEMETRY: onnxruntime's built-in Microsoft usage telemetry off (fusion turns it
+# off too, see fusion_runtime_core/_onnxruntime.py; here as well for code that imports it first).
 ENV PYTHONUNBUFFERED=1 \
     PIP_NO_CACHE_DIR=1 \
     FUSION_MODEL_DIR=/models \
-    FUSION_LOG_FORMAT=json
+    FUSION_LOG_FORMAT=json \
+    ORT_DISABLE_TELEMETRY=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         build-essential cmake libsndfile1 \

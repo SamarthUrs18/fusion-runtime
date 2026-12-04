@@ -15,6 +15,7 @@ set -euo pipefail
 
 cd "$(dirname "$0")/.."
 export FUSION_MODEL_DIR="${FUSION_MODEL_DIR:-/workspace/models}"
+export ORT_DISABLE_TELEMETRY="${ORT_DISABLE_TELEMETRY:-1}"  # onnxruntime's Microsoft usage telemetry off; blank counts as off
 # fusion's CUDA libraries come from PyPI (the `cuda` extra); the image's toolkit
 # shadows them and the symbols stop matching. These must come first.
 export LD_LIBRARY_PATH="$(python -c "import site,glob,os; p=site.getsitepackages()[0]; print(':'.join(sorted(glob.glob(os.path.join(p,'nvidia','*','lib')))))"):${LD_LIBRARY_PATH:-}"

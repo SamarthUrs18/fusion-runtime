@@ -22,9 +22,12 @@ ARG PYTHON_VERSION=3.11
 FROM nvidia/cuda:${CUDA_VERSION}-devel-ubuntu22.04 AS builder
 ARG PYTHON_VERSION
 
+# onnxruntime's built-in Microsoft usage telemetry stays off (fusion turns it off too; see
+# fusion_runtime_core/_onnxruntime.py). Here as well, for code that imports onnxruntime first.
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONUNBUFFERED=1 \
-    PIP_NO_CACHE_DIR=1
+    PIP_NO_CACHE_DIR=1 \
+    ORT_DISABLE_TELEMETRY=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python${PYTHON_VERSION} python${PYTHON_VERSION}-dev python${PYTHON_VERSION}-venv \
@@ -91,6 +94,7 @@ RUN pip uninstall -y onnxruntime \
 FROM nvidia/cuda:${CUDA_VERSION}-runtime-ubuntu22.04 AS runtime
 ARG PYTHON_VERSION
 
+# ORT_DISABLE_TELEMETRY: onnxruntime's Microsoft usage telemetry off (see the builder stage).
 # The CUDA libraries from PyPI (the `cuda` extra) go first. With the image's
 # toolkit ahead of them, whichever library loads first wins, and a mix of the
 # container's older libcudart and the newer cuBLAS/cuDNN dies on a missing
@@ -102,7 +106,8 @@ ENV DEBIAN_FRONTEND=noninteractive \
     FUSION_MODEL_DIR=/models \
     FUSION_AGENT=/app/agent.py \
     FUSION_IMAGE=gpu \
-    FUSION_LOG_FORMAT=json
+    FUSION_LOG_FORMAT=json \
+    ORT_DISABLE_TELEMETRY=1
 
 RUN apt-get update && apt-get install -y --no-install-recommends \
         python${PYTHON_VERSION} libsndfile1 \
