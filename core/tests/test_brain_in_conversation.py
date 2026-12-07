@@ -264,6 +264,16 @@ async def test_a_sentence_still_being_synthesized_when_the_user_cuts_in_is_never
     assert "audio" not in kinds[cut:next_turn], f"the interrupted reply was still spoken: {kinds}"
     assert "audio" in kinds[next_turn:], "the next turn should be answered"
 
+async def test_the_failure_that_ends_the_conversation_names_its_turn():
+    events = []
+    with pytest.raises(RuntimeError, match="timed out") as raised:
+        await _converse(_engine(_Brain(fails_on={1, 2}), turns={"max_failed_turns": 2}), _mic(_turns(3)),
+                        on_event=events.append)
+    assert raised.value.fusion_turn_id == "t2"
+    summaries = {e["turn_id"]: e["summary"].get("outcome") for e in events if e["type"] == "turn.trace"}
+    assert summaries.get("t2") == "error"
+
+
 # ---- what an agent holds across its pieces stays its own -------------------------------------
 
 def _anyio():

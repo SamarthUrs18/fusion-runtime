@@ -191,8 +191,8 @@ def _hello() -> bytes:
         return w.readframes(w.getnframes())
 
 
-def _fails_once_engine():
-    """The real engine, with fake speech, whose brain fails on the first turn only."""
+def _fails_once_engine(always: bool = False):
+    """The real engine, with fake speech, whose brain fails on the first turn only (or every turn)."""
     from fusion_runtime_core import BrainLLM, VoiceEngine
     from fusion_runtime_core.testing.fakes import FakeSTTRuntime, FakeTTSRuntime, fake_spec
 
@@ -200,7 +200,7 @@ def _fails_once_engine():
 
     async def brain(messages):
         asked.append(messages[-1].content)
-        if len(asked) == 1:
+        if always or len(asked) == 1:
             raise RuntimeError("model API timed out")
         yield "Here you go."
 
@@ -237,6 +237,29 @@ def test_one_failed_turn_keeps_the_browser_session_open(monkeypatch, events):
         assert len(asked) == 2
         assert wait_for(lambda: events.named("session.end"))
         assert events.named("session.end")[0].attrs["reason"] == "client_disconnected"
+
+
+def test_the_error_that_ends_the_call_names_the_turn_that_failed(monkeypatch):
+    """7 Dec 2026: after three failed turns the closing error had no turn_id, and that turn was
+    logged as "unfinished" instead of failed."""
+    import json
+
+    engine, asked = _fails_once_engine(always=True)
+    monkeypatch.setattr(server, "PipelineOrchestrator", engine)
+    turn = _hello() + b"\x00\x00" * 24000
+    errors = []
+    with TestClient(server.app, client=("127.0.0.1", 50000)) as client, client.websocket_connect("/v1/voice/ws") as ws:
+        ws.receive_json()
+        while len(errors) < 3:
+            for i in range(0, len(turn), 640):
+                ws.send_bytes(turn[i:i + 640])
+            while True:
+                message = ws.receive()
+                if message.get("text") and json.loads(message["text"]).get("type") == "error":
+                    errors.append(json.loads(message["text"]))
+                    break
+    assert [e["conversation_continues"] for e in errors] == [True, True, False]
+    assert [e["turn_id"] for e in errors] == ["t1", "t2", "t3"]
 
 
 def test_the_log_names_the_llm_an_environment_variable_put_in_place(monkeypatch):

@@ -223,7 +223,7 @@ class VoiceEngine:
             "message": ..., "fix": ..., "retryable": ...} — one turn failed (the brain or the
             model raised): nothing was said for it, and the conversation keeps listening. After
             `max_failed_turns` failures in a row (TurnSettings, 3 by default) run_pipeline
-            raises the last one instead
+            raises the last one instead, with the failed turn's id as `fusion_turn_id`
           {"type": "turn.trace", "turn_id": ..., "summary": {...}, "timeline": [...]}
 
         `trace` collects the per-turn timeline and telemetry for this
@@ -1321,23 +1321,32 @@ class VoiceEngine:
             first_token = True
             response_buffer = ""
 
-        def turn_failed(e: Exception) -> None:
+        def turn_failed(e: Exception, ends_conversation: bool = False) -> None:
             """One failed turn (the brain or the model raised): report it and keep listening. Its
             words aren't carried into the next turn: the user just asks again. Tools that already
-            ran are kept, with the words that asked for them (process_turn stores them)."""
+            ran are kept, with the words that asked for them (process_turn stores them).
+
+            The last of `max_failed_turns` in a row ends the conversation instead: the turn is
+            still recorded as failed, and the exception carries its turn id (`fusion_turn_id`) for
+            whoever reports the end, since the error is raised rather than emitted here."""
             turn_cleared()
             conversation.forget_carried()
             info = describe_error(e, getattr(e, STAGE_ATTR, None) or "llm")
             turn = trace.responding if trace is not None else None
+            turn_id = turn.turn_id if turn is not None else last_turn_id
             if trace is not None:
                 trace.event("turn.failed", turn=turn, level="error", stage=info.stage or "llm", error=info,
                             failed_in_a_row=failed_turns,
-                            hint="the conversation keeps listening; the user can ask again")
+                            hint=f"{failed_turns} turns failed in a row, so the conversation ends" if ends_conversation
+                            else "the conversation keeps listening; the user can ask again")
                 if turn is not None:
                     trace.end_turn(turn, "error")
+            if ends_conversation:
+                with contextlib.suppress(Exception):
+                    e.fusion_turn_id = turn_id
+                return
             if emit:
-                emit({"type": "error", "turn_id": turn.turn_id if turn is not None else last_turn_id,
-                      "conversation_continues": True, **info.for_client()})
+                emit({"type": "error", "turn_id": turn_id, "conversation_continues": True, **info.for_client()})
 
         async def speak_greeting(text: str) -> AsyncIterator[str]:
             """The agent's first words, before the caller says anything.
@@ -1406,6 +1415,7 @@ class VoiceEngine:
                 failed_turns += 1
                 limit = getattr(turn_config, "max_failed_turns", 3)
                 if limit and failed_turns >= limit:
+                    turn_failed(e, ends_conversation=True)
                     raise  # a run of failures: the agent can't answer, so the conversation ends
                 turn_failed(e)
                 yield REPLY_CUT_OFF  # nothing half-said is left to be spoken

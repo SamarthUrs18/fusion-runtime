@@ -1018,9 +1018,11 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                 error_code = info.code
                 if not getattr(e, "fusion_reported", False):  # pipeline errors are already logged and counted
                     telemetry.emit("session.error", level="error", stage="server", error=info)
+                current = trace.responding or trace.listening
                 await link.fail({"type": "error", "session_id": session_id,
-                                 "turn_id": (trace.responding or trace.listening).turn_id
-                                 if (trace.responding or trace.listening) else None,
+                                 # the turn that failed last, when a run of failed turns ended the call
+                                 "turn_id": getattr(e, "fusion_turn_id", None) or (current.turn_id if current else None),
+                                 "conversation_continues": False,
                                  **info.for_client()}, 1011)
         finally:
             for task in (send_task, receive_task, clock_task):
