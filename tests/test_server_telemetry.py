@@ -239,6 +239,26 @@ def test_one_failed_turn_keeps_the_browser_session_open(monkeypatch, events):
         assert events.named("session.end")[0].attrs["reason"] == "client_disconnected"
 
 
+def test_the_log_names_the_llm_an_environment_variable_put_in_place(monkeypatch):
+    """With FUSION_LLM_URL set, agent.loaded named the agent file's model, as if it hadn't taken."""
+    from pathlib import Path
+
+    from fusion_runtime.agent import load_agent
+
+    example = Path(__file__).parents[1] / "examples" / "agent.py"
+    monkeypatch.delenv("FUSION_LLM_URL", raising=False)
+    monkeypatch.delenv("FUSION_LLM_MODEL", raising=False)
+    agent = load_agent(example)
+    plain = server._described_with_overrides(agent, agent.config())
+    assert plain["llm"] == agent.describe()["llm"] and "llm_from" not in plain
+
+    monkeypatch.setenv("FUSION_LLM_URL", "http://127.0.0.1:9/v1")
+    monkeypatch.setenv("FUSION_LLM_MODEL", "served-model")
+    moved = server._described_with_overrides(agent, agent.config())
+    assert moved["llm"] == "served-model at http://127.0.0.1:9/v1"
+    assert moved["llm_from"] == "FUSION_LLM_URL, FUSION_LLM_MODEL"
+
+
 def test_fastapis_own_opentelemetry_is_off():
     # Newer FastAPI instruments every request with OpenTelemetry; with opentelemetry-api 1.46
     # that failed every request with a 500. fusion reports through its own telemetry.

@@ -53,6 +53,21 @@ from fusion_runtime.telemetry import (
 from fusion_runtime.transport import BrowserLink, Link
 
 
+def _described_with_overrides(agent, config) -> dict:
+    """The agent's summary for the log, naming the LLM really in use.
+
+    FUSION_LLM_URL / FUSION_LLM_MODEL replace the agent file's LLM; the log used to name the
+    file's model anyway, which reads as if the override hadn't taken.
+    """
+    from fusion_runtime.config import LLM_MODEL_ENV, LLM_URL_ENV
+
+    described = agent.describe()
+    overrides = [name for name in (LLM_URL_ENV, LLM_MODEL_ENV) if os.getenv(name)]
+    if overrides:
+        described["llm"] = f"{config.llm.model} at {config.llm.api_base}" if config.llm.api_base else config.llm.model
+        described["llm_from"] = ", ".join(overrides)
+    return described
+
 def _fastapi_options() -> dict:
     """FastAPI's own OpenTelemetry instrumentation, off.
 
@@ -110,7 +125,7 @@ async def startup():
     if agent_path:
         agent = load_agent(agent_path)
         config = agent.config()  # plus FUSION_LLM_URL / _MODEL / _TURN_* overrides
-        telemetry.emit("agent.loaded", stage="server", **agent.describe())
+        telemetry.emit("agent.loaded", stage="server", **_described_with_overrides(agent, config))
     else:
         agent = None
         config = load_profile(config_name)
