@@ -61,8 +61,11 @@ def speech_models():
     except Exception as e:  # not installed, or models not downloaded
         from fusion_runtime_core.testing.fakes import FakeSTTRuntime, FakeTTSRuntime, fake_spec
 
-        reason = type(e).__name__
-        return FakeSTTRuntime(fake_spec("stt")), FakeTTSRuntime(fake_spec("tts")), f"fakes ({reason})"
+        if isinstance(e, ImportError):
+            reason = "fusion-runtime isn't installed; pip install fusion-runtime for real speech"
+        else:
+            reason = f"Whisper or Kokoro isn't ready: {e}. Run: frun models pull"
+        return FakeSTTRuntime(fake_spec("stt")), FakeTTSRuntime(fake_spec("tts")), f"stand-ins, not real speech ({reason})"
 
 
 async def microphone(path: Path):
