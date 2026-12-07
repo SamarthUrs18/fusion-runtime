@@ -264,6 +264,42 @@ async def test_a_sentence_still_being_synthesized_when_the_user_cuts_in_is_never
     assert "audio" not in kinds[cut:next_turn], f"the interrupted reply was still spoken: {kinds}"
     assert "audio" in kinds[next_turn:], "the next turn should be answered"
 
+async def test_a_reply_cut_off_while_it_plays_is_remembered_as_far_as_it_was_heard():
+    """7 Dec 2026: the caller heard "Our return policy is simple." and cut in; the model was told
+    it had said the whole answer. Now the history, the final event and the "interrupted" event
+    all hold what was heard, and the reply gets one final event, not two."""
+    asked, events = [], []
+
+    async def brain(messages):
+        asked.append([(m.role, m.content) for m in messages[1:]])
+        if len(asked) == 1:
+            yield "First sentence of the answer, which is long enough to take a while. "
+            yield "Second sentence of the answer, which is also long enough to take a while. "
+            yield "Third sentence of the answer, which takes about as long as the others do. "
+            yield "Fourth sentence, the last one, which the caller should never get to hear."
+        else:
+            yield "Sure."
+
+    barge_in = BargeInState()
+    engine = _engine(brain, turns={"resume_window_ms": 0})  # a new question, not the first one carried on
+    await engine.initialize()
+    try:
+        async for _ in engine.run_pipeline(_mic(SPEECH + _silence(0.9) + SPEECH + _silence(2.0)), system_prompt="s",
+                                           barge_in=barge_in, on_event=events.append):
+            barge_in.set_playing(True)  # the app's speaker, still playing what it was given
+    finally:
+        await engine.shutdown()
+
+    interrupted = next(e for e in events if e["type"] == "interrupted")
+    remembered = dict(asked[1])["assistant"]
+    assert remembered == interrupted["heard"] and interrupted["turn_id"] == "t1"
+    assert remembered.startswith("First sentence") and "Fourth" not in remembered
+    first_turn = events[:next(i for i, e in enumerate(events) if e["type"] == "transcript" and e.get("is_final")
+                              and i > events.index(interrupted))]
+    finals = [e for e in first_turn if e["type"] == "response" and e.get("is_final")]
+    assert len(finals) == 1, f"one final reply event per turn, got {finals}"
+
+
 async def test_the_failure_that_ends_the_conversation_names_its_turn():
     events = []
     with pytest.raises(RuntimeError, match="timed out") as raised:

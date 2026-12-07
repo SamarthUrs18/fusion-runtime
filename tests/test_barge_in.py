@@ -73,7 +73,7 @@ class TestBargeInWatcher:
 
         await orch._barge_in_watcher(audio(), barge_in, emit=events.append)
         assert barge_in.interrupted.is_set()
-        assert {"type": "interrupted"} in events
+        assert any(e["type"] == "interrupted" for e in events)
         assert barge_in.speaking is False, "should stop watching until the next turn starts"
 
     async def test_still_interruptible_while_the_client_plays_after_generation_ends(self):
@@ -93,7 +93,7 @@ class TestBargeInWatcher:
 
         await orch._barge_in_watcher(audio(), barge_in, emit=events.append)
         assert barge_in.interrupted.is_set()
-        assert {"type": "interrupted"} in events
+        assert any(e["type"] == "interrupted" for e in events)
 
     async def test_ignores_brief_blips(self):
         orch = make_orchestrator(min_speech_ms=300)

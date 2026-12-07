@@ -2,7 +2,81 @@
 import asyncio
 import time
 from dataclasses import dataclass, field
-from typing import Optional
+from typing import List, Optional
+
+# Speech runs at roughly 14 characters a second; used only to guess how long a sentence whose audio
+# was still being made would have lasted.
+SECONDS_PER_CHAR = 0.07
+
+
+@dataclass
+class _Sentence:
+    text: str
+    round: int
+    audio_s: float = 0.0
+    complete: bool = False  # all of its audio was sent
+
+
+@dataclass
+class SpokenReply:
+    """What of one reply went out as audio, sentence by sentence, and when the user began to hear it.
+
+    A reply is written faster than it's spoken, so when the user cuts in, most of what the brain
+    wrote was never heard. The conversation history records what was (`heard`), not the whole
+    reply: otherwise the model goes on as if it had told the user things they never heard.
+    """
+    sentences: List[_Sentence] = field(default_factory=list)
+    first_audio_at: Optional[float] = None  # time.monotonic() the first audio went out
+    playback_started_at: Optional[float] = None  # when the client reported it started playing
+    round: int = 0  # tool rounds: the reply after a tool call is a new round
+    turn_id: Optional[str] = None  # the turn this replies to (it may still be playing after that turn ended)
+
+    def start_sentence(self, text: str) -> int:
+        self.sentences.append(_Sentence(text=text.strip(), round=self.round))
+        return len(self.sentences) - 1
+
+    def add_audio(self, index: int, seconds: float) -> None:
+        if self.first_audio_at is None:
+            self.first_audio_at = time.monotonic()
+        self.sentences[index].audio_s += seconds
+
+    def finish_sentence(self, index: int) -> None:
+        self.sentences[index].complete = True
+
+    def next_round(self) -> None:
+        self.round += 1
+
+    def heard(self, at: Optional[float], round: Optional[int] = None) -> str:
+        """The words the user had heard by `at` (time.monotonic()), from `round` only if given.
+
+        Playback starts when the client said it did (or when the first audio went out, for clients
+        that don't say) and runs in real time from there. A sentence the user was in the middle of
+        keeps the share of its words already spoken, ending in a dash.
+        """
+        start = self.first_audio_at
+        if self.playback_started_at is not None and start is not None and self.playback_started_at > start:
+            start = self.playback_started_at
+        if start is None or at is None:
+            return ""
+        left = max(0.0, at - start)
+        pieces: List[str] = []
+        for sentence in self.sentences:
+            if sentence.audio_s <= 0 or left <= 0:
+                break
+            if round is None or sentence.round == round:
+                length = sentence.audio_s if sentence.complete else max(sentence.audio_s,
+                                                                        len(sentence.text) * SECONDS_PER_CHAR)
+                if left >= length and sentence.complete:
+                    pieces.append(sentence.text)
+                else:
+                    spoken = min(left, sentence.audio_s) / length
+                    words = sentence.text.split()
+                    some = words[:int(len(words) * spoken)]
+                    if some:
+                        pieces.append(" ".join(some) + "—")
+                    break
+            left -= sentence.audio_s
+        return " ".join(pieces)
 
 
 @dataclass
@@ -38,6 +112,11 @@ class BargeInState:
     # Held off: this speech must be heard in full (a greeting that says "this call is recorded").
     # Ends when the client reports it finished playing, or when the next reply starts.
     protected: bool = False
+    # The reply being said now: what of it went out as audio, so a cut-off reply is recorded as heard
+    reply: SpokenReply = field(default_factory=SpokenReply)
+    # Set by the speech stage: replies' audio is recorded in `reply`. Without it (the conversation
+    # loop driven on its own, with no speech) there's no knowing what was heard.
+    audio_tracked: bool = False
 
     @property
     def speaking(self) -> bool:
@@ -60,6 +139,7 @@ class BargeInState:
         self.generating = True
         self.protected = False
         self._fired = False
+        self.reply = SpokenReply()
         self.speaking_since = time.monotonic()
         self.interrupted.clear()
 
@@ -70,6 +150,8 @@ class BargeInState:
     def set_playing(self, playing: bool):
         if playing and not self.generating and not self.playing and self.speaking_since is None:
             self.speaking_since = time.monotonic()
+        if playing and self.reply.first_audio_at is not None and self.reply.playback_started_at is None:
+            self.reply.playback_started_at = time.monotonic()
         self.playing = playing
         if not playing and not self.generating:
             self.speaking_since = None

@@ -159,7 +159,14 @@
       msg.text + (msg.is_final && msg.interrupted ? " — (cut off, you interrupted)" : "");
   });
 
-  session.on("interrupted", function () { say("You interrupted — the agent stopped."); });
+  session.on("interrupted", function (msg) {
+    // Show what you heard of the reply, not everything it had written by then
+    if (replyLine && msg && typeof msg.heard === "string") {
+      replyLine.querySelector(".text").textContent =
+        (msg.heard || "(stopped before it said anything)") + " — (cut off, you interrupted)";
+    }
+    say("You interrupted — the agent stopped.");
+  });
   session.on("turn_resumed", function () { say("You kept talking, so both parts are answered together."); });
   session.on("echo_discarded", function () { say("That was the agent's own voice coming back, so it was ignored."); });
   session.on("audio_problem", function (msg) { say(msg.message, true); });

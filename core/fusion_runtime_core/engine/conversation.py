@@ -63,12 +63,12 @@ class Conversation:
         return [system, *(m for turn in reversed(kept) for m in turn), user]
 
     def add_turn(self, user_text: str, reply_text: str, interrupted: bool = False,
-                 steps: Sequence[Message] = ()) -> None:
+                 steps: Sequence[Message] = ()) -> Optional[List[Message]]:
         """Record a finished (or interrupted) exchange.
 
         `steps` are the tool calls and results made during the turn, in order (each assistant
         message that asked for tools, then its tool messages); `reply_text` is what was said after
-        the last of them.
+        the last of them. Returns the stored turn, for `revise_reply`; None if nothing was stored.
         """
         user_text = self._with_carried(user_text)
         self._carried_user_text = ""
@@ -76,13 +76,34 @@ class Conversation:
         if not reply_text and not steps:
             if interrupted:
                 self._carried_user_text = user_text  # nothing was said back; fold into the next message
-            return
+            return None
         turn = [Message(role="user", content=user_text), *steps]
         if reply_text:
             turn.append(Message(role="assistant", content=reply_text))
         self._turns.append(turn)
         if len(self._turns) > max(self.max_messages, 0):  # keep memory bounded on long calls
             del self._turns[:len(self._turns) - max(self.max_messages, 0)]
+        return turn
+
+    def revise_reply(self, turn: Optional[List[Message]], heard: str) -> None:
+        """The user cut off a reply already recorded: keep only what they heard of it.
+
+        `turn` is what add_turn returned; nothing happens if it has left the history since (a turn
+        the user carried on from is retracted, an old one trimmed). If they heard none of it, the
+        reply goes, and with no tool calls left either, their words join their next message, as
+        for a reply cut off before it began.
+        """
+        stored = next((t for t in self._turns if t is turn), None)
+        if stored is None or len(stored) < 2 or stored[-1].role != "assistant" or stored[-1].tool_calls:
+            return
+        heard = heard.strip()
+        if heard:
+            stored[-1] = Message(role="assistant", content=heard)
+            return
+        stored.pop()
+        if len(stored) == 1:  # only the user's words are left
+            self._turns.remove(stored)
+            self._carried_user_text = f"{stored[0].content} {self._carried_user_text}".strip()
 
     def retract_last_turn(self) -> Optional[str]:
         """Undo the last exchange: the user wasn't finished, they paused.

@@ -215,8 +215,9 @@ class VoiceEngine:
         on_event(dict) — optional callback receiving live events:
           {"type": "transcript", "text": ..., "is_final": bool}
           {"type": "response", "text": <chunk so far>}
-          {"type": "interrupted"} — the user talked over the agent: stop playing the audio
-            already given to you, now (what comes next is the answer to them)
+          {"type": "interrupted", "turn_id": ..., "heard": <what of the reply they heard>} — the
+            user talked over the agent: stop playing the audio already given to you, now (what
+            comes next is the answer to them). The history keeps only the words heard
           {"type": "turn_resumed", "replaces": <turn id>} — the user carried on after a pause;
             the reply to that turn was withdrawn and its words join the new turn
           {"type": "error", "turn_id": ..., "conversation_continues": True, "code": ...,
@@ -549,7 +550,10 @@ class VoiceEngine:
                                         speech_over_bot_ms=round(speech_run_ms), needed_ms=min_speech_ms)
                         speech_run_ms = 0.0
                         if emit:
-                            emit({"type": "interrupted"})
+                            turn = trace.responding if trace is not None else None
+                            emit({"type": "interrupted",
+                                  "turn_id": turn.turn_id if turn is not None else barge_in.reply.turn_id,
+                                  **({"heard": barge_in.reply.heard(barge_in.fired_at)} if barge_in.audio_tracked else {})})
                 else:
                     if speech_run_ms >= min_speech_ms / 2 and trace is not None:
                         # Logged so a missed interruption leaves evidence: speech
@@ -837,6 +841,10 @@ class VoiceEngine:
         last_turn_started: Optional[float] = None
         last_turn_id: Optional[str] = None  # the turn the latest reply was for
         failed_turns = 0  # in a row: one failed turn doesn't end the conversation, a run of them does
+        # The last reply recorded whole, with its audio record: if the user cuts in while it's still
+        # playing, the history keeps only what they heard of it (revised when the next turn starts)
+        recorded_reply = None
+        round_text_now = ""  # the current tool round's words, for heard_so_far without a speech stage
         turn_numbers = itertools.count(1)  # turn ids when there is no trace to number them
 
         heard_language: Optional[str] = None  # what STT detected most recently (when not fixed in config)
@@ -1074,8 +1082,29 @@ class VoiceEngine:
                 emit({"type": "turn_resumed", "replaces": last_turn_id})
             return last_turn_id
 
+        def heard_so_far(round: Optional[int] = None) -> str:
+            """What the user heard of the reply being said now, by the moment they cut in.
+
+            Without a speech stage recording the audio, all that was written (the last round's
+            words after tool calls), as there's no knowing."""
+            if barge_in is None or not barge_in.audio_tracked:
+                return (round_text_now if round is not None else response_buffer).strip()
+            return barge_in.reply.heard(barge_in.fired_at if barge_in.fired else None, round)
+
+        def revise_cut_off_reply() -> None:
+            """A reply recorded whole, then talked over while it still played: keep what was heard."""
+            nonlocal recorded_reply
+            if recorded_reply is None:
+                return
+            stored, spoken = recorded_reply
+            recorded_reply = None
+            if barge_in is not None and barge_in.audio_tracked and barge_in.reply is spoken and barge_in.fired:
+                conversation.revise_reply(stored, spoken.heard(barge_in.fired_at, spoken.round if spoken.round else None))
+
         async def process_turn(transcript: str) -> AsyncIterator[str]:
-            nonlocal first_token, response_buffer, last_bot_text, last_turn_started, last_turn_id
+            nonlocal first_token, response_buffer, last_bot_text, last_turn_started, last_turn_id, recorded_reply
+            nonlocal round_text_now
+            revise_cut_off_reply()
             replaces = resume_previous_turn()
             if replaces is None and conversation.has_carried_text:
                 # The last turn was cut off before the brain said anything (it was thinking), so
@@ -1105,6 +1134,7 @@ class VoiceEngine:
 
             if barge_in is not None:
                 barge_in.mark_speaking()
+                barge_in.reply.turn_id = turn_id
 
             llm_config = getattr(self.config, "llm", None)
             resolved = self.__dict__.get("resolved_models", {}).get("llm")
@@ -1125,6 +1155,7 @@ class VoiceEngine:
             steps: List[Message] = []  # tool calls this turn with their results, kept in the history
             answer_dropped = False  # cut in on after a lookup finished: no answer was spoken
             round_text = ""
+            final_sent = False  # one final "response" event per turn, even when it's cut off afterwards
 
             # One round per model reply. A reply that asks for tools gets them run and the results
             # sent back, and the model answers again; the last round is offered no tools, so the
@@ -1132,7 +1163,7 @@ class VoiceEngine:
             try:
                 for tool_round in range(max_tool_rounds + 1):
                     offered = tool_specs if tool_round < max_tool_rounds else ()
-                    round_text = ""
+                    round_text = round_text_now = ""
                     tool_calls: tuple = ()
                     # A new turn has nothing buffered to play, so it's due now. Playback-aware
                     # scheduling will move this deadline as the call's unplayed audio changes.
@@ -1196,14 +1227,16 @@ class VoiceEngine:
                                         trace.event("llm.stopped", turn=turn, stage="llm", reason="barge_in",
                                                     stop_ms=turn.between_ms("barge_in_fired", "llm_stopped"))
                                     await stream.aclose()
-                                    if emit:
+                                    if emit and not final_sent:
                                         # A normal reply only gets printed client-side on
                                         # its is_final event — without this, a cut-off
                                         # reply would vanish from the transcript entirely
                                         # (its audio played partially, but nothing shown).
+                                        # Its text is what the user heard, not all that was written.
+                                        final_sent = True
                                         emit({
                                             "type": "response",
-                                            "text": response_buffer,
+                                            "text": heard_so_far(),
                                             "is_final": True,
                                             "interrupted": True,
                                         })
@@ -1226,6 +1259,7 @@ class VoiceEngine:
 
                                 if llm_result.text:
                                     round_text += llm_result.text
+                                    round_text_now = round_text
                                     response_buffer += llm_result.text
                                     if turn is not None:
                                         turn.add("llm_tokens")
@@ -1235,7 +1269,8 @@ class VoiceEngine:
                                 # the client's "is_final" completion event never arrives
                                 # and nothing ever gets printed even though TTS already
                                 # spoke the reply.
-                                if emit and (llm_result.text or is_final):
+                                if emit and (llm_result.text or is_final) and not final_sent:
+                                    final_sent = final_sent or is_final
                                     emit({
                                         "type": "response",
                                         "text": response_buffer,
@@ -1263,6 +1298,8 @@ class VoiceEngine:
                     asked = Message(role="assistant", content=round_text, tool_calls=tool_calls)
                     messages = [*messages, asked]
                     results, cut_off = await self._run_tools(tool_calls, tools_by_name, barge_in, trace, turn)
+                    if barge_in is not None:
+                        barge_in.reply.next_round()  # what's said next is the answer after the tools
                     if results is not None:
                         answered = [Message(role="tool", content=result.content, name=call.name, tool_call_id=call.id)
                                     for call, result in zip(tool_calls, results, strict=True)]
@@ -1274,8 +1311,9 @@ class VoiceEngine:
                         # instead of a guess; one that didn't is gone, as if never asked.
                         finish_reason = "interrupted"
                         answer_dropped = results is not None  # the lookup's words already sit in `asked`
-                        if emit:
-                            emit({"type": "response", "text": response_buffer.strip(), "is_final": True,
+                        if emit and not final_sent:
+                            final_sent = True
+                            emit({"type": "response", "text": heard_so_far(), "is_final": True,
                                   "interrupted": True})
                         yield REPLY_CUT_OFF
                         break
@@ -1308,8 +1346,20 @@ class VoiceEngine:
             last_bot_text = response_buffer
             # A call cut off before its results came back isn't kept: its words ("Let me check.")
             # are the last round's text, stored as the reply.
-            conversation.add_turn(transcript, "" if answer_dropped else (round_text if steps else response_buffer),
-                                  interrupted=finish_reason == "interrupted", steps=steps)
+            interrupted = finish_reason == "interrupted"
+            if answer_dropped:
+                reply_text = ""
+            elif interrupted:
+                # Only what the user heard: the rest was written but never said, and the model would
+                # otherwise go on as if it had told them (a cut-off "Our return policy is simple."
+                # was stored with the thirty days, the refund time and "Shipping" after it).
+                # After tool calls, the reply is the last round's words.
+                reply_text = heard_so_far(barge_in.reply.round if steps and barge_in is not None else None)
+            else:
+                reply_text = round_text if steps else response_buffer
+            stored = conversation.add_turn(transcript, reply_text, interrupted=interrupted, steps=steps)
+            # Recorded whole; if the user cuts in while it's still playing, revised at the next turn
+            recorded_reply = (stored, barge_in.reply) if stored is not None and not interrupted and barge_in else None
             response_buffer = ""
             first_token = True
 
@@ -1611,6 +1661,8 @@ class VoiceEngine:
         first_chunk = True
         output_rate = self._output_rate()
         tts_scheduler = self.scheduler("tts")
+        if barge_in is not None:
+            barge_in.audio_tracked = True  # replies' audio is recorded here, so cut-offs are kept as heard
         session_id = trace.session_id if trace is not None else None
 
         def cut_off() -> bool:
@@ -1627,12 +1679,20 @@ class VoiceEngine:
         async for segment in speakable_segments(llm_stream):
             if not segment.strip() or cut_off():
                 continue
+            # Which words went out as audio, and when: a reply cut off is recorded as heard
+            spoken = barge_in.reply if barge_in is not None else None
+            index = spoken.start_sentence(segment) if spoken is not None else 0
             ready = prerendered.get(self._tts_key(segment))
             if ready is not None:  # said before the call started (the greeting): no synthesis, no wait
                 for pcm in ready:
                     if cut_off():
                         break
+                    if spoken is not None:
+                        spoken.add_audio(index, len(pcm) / 2 / output_rate)
                     yield pcm
+                else:
+                    if spoken is not None:
+                        spoken.finish_sentence(index)
                 continue
             request = self._tts_request(segment, session_id)
             stream = self.tts.synthesize(request)
@@ -1644,6 +1704,8 @@ class VoiceEngine:
                         try:
                             chunk = await stream.__anext__()
                         except StopAsyncIteration:
+                            if spoken is not None:
+                                spoken.finish_sentence(index)  # all of its audio went out
                             break
                         except Exception as e:
                             raise tag_stage(e, "tts")
@@ -1667,6 +1729,8 @@ class VoiceEngine:
                         break
                     if first_chunk:
                         first_chunk = False
+                    if spoken is not None:
+                        spoken.add_audio(index, len(pcm) / 2 / output_rate)
                     yield pcm
             finally:
                 await stream.aclose()
