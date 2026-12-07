@@ -236,7 +236,9 @@ def capacity(rows: List[dict], target_ms: float) -> str:
 
 async def _bench(url: str, key: str, audio: bytes, callers: List[int], turns: int, label: str,
                  target_ms: Optional[float], json_out: Optional[Path]) -> None:
-    ws_url = url.rstrip("/") + "/v1/voice/ws"
+    from fusion_runtime.cli._common import voice_socket_url
+
+    ws_url = voice_socket_url(url)
     typer.echo(f"{label or ws_url}  —  {len(audio) / 2 / 16000:.2f}s of caller audio, {turns} turn(s) each\n")
     rows, baseline = [], None
     for count in callers:
@@ -258,7 +260,8 @@ async def _bench(url: str, key: str, audio: bytes, callers: List[int], turns: in
 
 
 def bench(
-    url: str = typer.Option("ws://127.0.0.1:8000", "--url", help="The running server."),
+    url: str = typer.Option("ws://127.0.0.1:8000", "--url",
+                            help="The running server: ws://, wss://, http:// or https://."),
     key: str = typer.Option(None, "--key", help="An accepted key. For a server on this machine it's found for you."),
     callers: str = typer.Option("1,2,4", "--callers", help="How many callers at once, per round, comma separated."),
     turns: int = typer.Option(3, "--turns", min=1, help="Turns per caller, after one warm-up turn."),
@@ -278,6 +281,9 @@ def bench(
     if not counts or min(counts) < 1:
         raise typer.BadParameter("--callers needs at least one number, each 1 or more")
     sound = load_audio(audio_path(audio))
+    from fusion_runtime.cli._common import voice_socket_url
+
+    url = voice_socket_url(url)  # http:// or a bare host:port work too, as in `frun token`
     try:
         asyncio.run(_bench(url, resolve_key(url, key), sound, counts, turns, label, target_ms, json_out))
     except OSError as e:

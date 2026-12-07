@@ -81,3 +81,22 @@ def test_a_call_the_server_drops_is_a_failure_not_a_crash(monkeypatch):
     assert len(results) == 2 and all("closed the call (internal error)" in r["error"] for r in results)
     row = bench_module.summarize(2, results, 1.0)
     assert row["failed"] == 2 and "median_ms" not in row
+
+
+def test_an_http_url_is_accepted_like_frun_token_takes_it(monkeypatch):
+    """5 Dec test: `frun bench --url http://...` crashed with a raw InvalidURI traceback."""
+    monkeypatch.setenv("FUSION_API_KEY", "")
+    result = runner.invoke(app, ["bench", "--url", "http://127.0.0.1:9", "--callers", "1", "--turns", "1"])
+    assert result.exit_code == 1 and "Is the server running?" in result.output
+    assert "Traceback" not in result.output
+
+
+def test_every_way_of_writing_the_server_reaches_the_voice_socket():
+    from fusion_runtime.cli._common import voice_socket_url
+
+    socket = "ws://127.0.0.1:8000/v1/voice/ws"
+    for given in ("ws://127.0.0.1:8000", "ws://127.0.0.1:8000/", "http://127.0.0.1:8000", "127.0.0.1:8000",
+                  socket, " http://127.0.0.1:8000/ "):
+        assert voice_socket_url(given) == socket, given
+    assert voice_socket_url("https://abc-8888.proxy.runpod.net") == "wss://abc-8888.proxy.runpod.net/v1/voice/ws"
+    assert voice_socket_url("wss://host/custom/path") == "wss://host/custom/path"  # a path given is kept

@@ -395,6 +395,13 @@ def test_talk_passes_url_and_echo_cancellation(monkeypatch):
     assert (client.uri, client.echo_cancellation) == ("ws://box:9000/v1/voice/ws", False)
 
 
+def test_talk_takes_an_http_address_too(monkeypatch):
+    _fake_client(monkeypatch)
+    result = runner.invoke(app, ["talk", "--url", "http://box:9000"])
+    assert result.exit_code == 0, result.output
+    assert _FakeClient.instances[-1].uri == "ws://box:9000/v1/voice/ws"
+
+
 def test_talk_echo_cancellation_on_by_default_and_env_can_disable(monkeypatch):
     _fake_client(monkeypatch)
     runner.invoke(app, ["talk"])

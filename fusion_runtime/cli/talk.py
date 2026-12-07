@@ -23,7 +23,8 @@ def _audio_available() -> bool:
 
 
 def talk(
-    url: str = typer.Option(DEFAULT_URL, "--url", help="WebSocket URL of the server."),
+    url: str = typer.Option(DEFAULT_URL, "--url",
+                            help="The server: ws://host:port/v1/voice/ws, or just http://host:port."),
     no_aec: bool = typer.Option(
         False, "--no-aec",
         help="Turn off echo cancellation. The mic is then muted while the bot talks, so you can't interrupt.",
@@ -45,7 +46,9 @@ def talk(
     import websockets
 
     from fusion_runtime.cli import _talk_client
+    from fusion_runtime.cli._common import voice_socket_url
 
+    url = voice_socket_url(url)  # http:// or a bare host:port work too
     echo_cancellation = not no_aec and os.environ.get("FUSION_AEC", "1") not in ("0", "false", "False")
     typer.echo(f"Connecting to {url}")
     if sys.platform == "darwin":
