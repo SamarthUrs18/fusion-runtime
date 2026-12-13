@@ -16,6 +16,7 @@ agent = Agent(
         "Help callers check an order, change a delivery address, or start a return. "
         "Keep every answer to one short sentence, and ask for the order number when you need it."
     ),
+    greeting="Hi, this is ShopKart. How can I help with your order?",  # said as soon as a caller connects
     # Models: a catalog id (`frun models list`), a file path, hf:owner/repo, or a URL.
     # A plain name is enough when there's nothing to configure.
     stt=STT("whisper-tiny.en"),
