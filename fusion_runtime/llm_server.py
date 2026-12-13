@@ -188,6 +188,9 @@ def plan(llm, *, has_tools: bool, environ: Optional[Mapping[str, str]] = None) -
     command += [str(a) for a in extra]
 
     child_env = {k: v for k, v in env_vars.items() if not _is_secret(k)}
+    if _keep_private(child_env, model, revision, from_hub=ref.startswith("hf:")):
+        notes.append(f"the model is on disk, so {engine.display} starts without asking the Hugging Face Hub "
+                     "about it (HF_HUB_OFFLINE=1)")
     if bin_dir:
         # Both engines compile kernels on first use and call `ninja` from their own environment
         child_env["PATH"] = bin_dir + os.pathsep + child_env.get("PATH", "")
@@ -195,6 +198,46 @@ def plan(llm, *, has_tools: bool, environ: Optional[Mapping[str, str]] = None) -
     hung_after = _number(options, "hung_after_s", HUNG_AFTER_S, 10, None)
     return LaunchPlan(engine, model_name, f"http://127.0.0.1:{port}/v1", command, child_env, timeout, notes,
                       gpu_memory, hung_after)
+
+
+def _unset(env: Mapping[str, str], name: str) -> bool:
+    return not (env.get(name) or "").strip()
+
+
+def _keep_private(env: Dict[str, str], model: str, revision: Optional[str], from_hub: bool) -> bool:
+    """Nothing about this server leaves the machine unless you say so (set a variable yourself to
+    choose otherwise). vLLM sends usage statistics to stats.vllm.ai by default, and both engines ask
+    the Hugging Face Hub about the model on every start, even one already on disk, which tells the Hub
+    which model this machine runs. Returns whether the engine starts offline."""
+    if _unset(env, "VLLM_NO_USAGE_STATS"):
+        env["VLLM_NO_USAGE_STATS"] = "1"
+    if _unset(env, "HF_HUB_DISABLE_TELEMETRY"):
+        env["HF_HUB_DISABLE_TELEMETRY"] = "1"
+    if not _unset(env, "HF_HUB_OFFLINE"):
+        return False
+    on_disk = os.path.isdir(model) if not from_hub else _complete_on_disk(model, revision, _hub_cache(env))
+    if on_disk:
+        env["HF_HUB_OFFLINE"] = "1"
+    return on_disk
+
+
+def _hub_cache(env: Mapping[str, str]) -> Optional[Path]:
+    """The Hugging Face cache the engine will read, from its own environment."""
+    if not _unset(env, "HF_HUB_CACHE"):
+        return Path(env["HF_HUB_CACHE"])
+    if not _unset(env, "HF_HOME"):
+        return Path(env["HF_HOME"]) / "hub"
+    return None  # huggingface_hub's default
+
+
+def _complete_on_disk(repo: str, revision: Optional[str], cache_dir: Optional[Path] = None) -> bool:
+    """The whole model is in Hugging Face's cache. False when unsure: then the engine asks the Hub."""
+    try:
+        from fusion_runtime.catalog.download import engine_model_complete
+
+        return engine_model_complete(repo, revision, cache_dir=cache_dir)
+    except Exception:
+        return False
 
 
 def _downloaded(repo: str, revision: Optional[str]) -> bool:

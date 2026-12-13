@@ -1,5 +1,6 @@
 """frun up starting vLLM / SGLang: the command it builds, when it starts nothing, and the process
 it looks after. A fake engine (a script that answers /health like vLLM) stands in for the real one."""
+import json
 import os
 import signal
 import socket
@@ -506,3 +507,53 @@ def test_hung_after_is_a_launch_setting(engine_env):
     with pytest.raises(LaunchError, match="hung_after_s must be at least 10"):
         llm_server.plan(llm_config(LLM("vllm:hf:org/model", hung_after_s=2, engine_env=str(engine_env))),
                         has_tools=False)
+
+
+# ---- nothing leaves the machine: vLLM's usage statistics, and the Hub on every start ----------
+
+def _cached_model(home, repo="org/model", shards=("model-00001-of-00002.safetensors",
+                                                  "model-00002-of-00002.safetensors")):
+    """A model in Hugging Face's cache layout under HF_HOME, as vLLM leaves it after a download."""
+    root = home / "hub" / ("models--" + repo.replace("/", "--"))
+    (root / "refs").mkdir(parents=True)
+    (root / "refs" / "main").write_text("abc123")
+    snapshot = root / "snapshots" / "abc123"
+    snapshot.mkdir(parents=True)
+    (root / "blobs").mkdir()
+    for name in ("config.json", "tokenizer.json", *shards):
+        (snapshot / name).write_text("{}")
+    (snapshot / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": {"a": "model-00001-of-00002.safetensors", "b": "model-00002-of-00002.safetensors"}}))
+    return snapshot
+
+
+def test_a_model_on_disk_starts_the_engine_offline_and_without_usage_statistics(engine_env, tmp_path):
+    _cached_model(tmp_path)
+    launch = llm_server.plan(llm_config(LLM("vllm:hf:org/model", engine_env=str(engine_env))), has_tools=False,
+                             environ={"PATH": "/usr/bin", "HF_HOME": str(tmp_path)})
+    assert launch.env["VLLM_NO_USAGE_STATS"] == "1"  # vLLM reports to stats.vllm.ai unless told not to
+    assert launch.env["HF_HUB_DISABLE_TELEMETRY"] == "1"
+    assert launch.env["HF_HUB_OFFLINE"] == "1"  # otherwise it asks the Hub about the model on every start
+    assert any("without asking the Hugging Face Hub" in n for n in launch.notes)
+
+
+def test_a_model_not_all_there_lets_the_engine_reach_the_hub(engine_env, tmp_path):
+    snapshot = _cached_model(tmp_path, shards=("model-00001-of-00002.safetensors",))  # a shard never came
+    environ = {"PATH": "/usr/bin", "HF_HOME": str(tmp_path)}
+    launch = llm_server.plan(llm_config(LLM("vllm:hf:org/model", engine_env=str(engine_env))), has_tools=False,
+                             environ=environ)
+    assert "HF_HUB_OFFLINE" not in launch.env and launch.env["VLLM_NO_USAGE_STATS"] == "1"
+    (snapshot / "model-00002-of-00002.safetensors").write_text("{}")
+    (snapshot.parent.parent / "blobs" / "f00d.incomplete").write_text("")  # a download cut short
+    launch = llm_server.plan(llm_config(LLM("vllm:hf:org/model", engine_env=str(engine_env))), has_tools=False,
+                             environ=environ)
+    assert "HF_HUB_OFFLINE" not in launch.env
+
+
+def test_your_own_choice_about_statistics_and_the_hub_is_kept(engine_env, tmp_path):
+    _cached_model(tmp_path)
+    launch = llm_server.plan(llm_config(LLM("vllm:hf:org/model", engine_env=str(engine_env))), has_tools=False,
+                             environ={"PATH": "/usr/bin", "HF_HOME": str(tmp_path), "VLLM_NO_USAGE_STATS": "0",
+                                      "HF_HUB_OFFLINE": "0"})
+    assert launch.env["VLLM_NO_USAGE_STATS"] == "0" and launch.env["HF_HUB_OFFLINE"] == "0"
+    assert not any("Hugging Face Hub" in n for n in launch.notes)

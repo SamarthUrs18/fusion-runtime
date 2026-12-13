@@ -22,8 +22,10 @@
 services:
   vllm:
     image: vllm/vllm-openai:latest
+    # Starts vLLM offline once the model is on disk (see vllm_start.sh)
+    entrypoint: ["/bin/sh", "/fusion/vllm_start.sh"]
     command:
-      - --model=Qwen/Qwen2.5-7B-Instruct-AWQ
+      - Qwen/Qwen2.5-7B-Instruct-AWQ        # the model: first, the start script reads it
       - --host=0.0.0.0
       - --port=8002
       - --gpu-memory-utilization=0.6        # the rest is for Whisper and Kokoro
@@ -33,8 +35,11 @@ services:
     ipc: host                               # vLLM's shared memory between processes
     volumes:
       - ./hf:/root/.cache/huggingface       # the model, kept across restarts
+      - ./vllm_start.sh:/fusion/vllm_start.sh:ro
     environment:
       HF_TOKEN: ${HF_TOKEN:-}               # only for gated models
+      VLLM_NO_USAGE_STATS: "1"              # vLLM reports usage to stats.vllm.ai unless this is 1
+      HF_HUB_DISABLE_TELEMETRY: "1"
     deploy:
       resources:
         reservations:

@@ -1,4 +1,5 @@
 """Downloading models into the model directory: catalog entries, and any Hugging Face repo."""
+import json
 import os
 import re
 import shutil
@@ -226,6 +227,37 @@ def in_engine_cache(repo: str, filename: str = "config.json", revision: Optional
     from huggingface_hub import try_to_load_from_cache
 
     return isinstance(try_to_load_from_cache(repo, filename, revision=revision), str)
+
+
+def engine_model_complete(repo: str, revision: Optional[str] = None, cache_dir: Optional[Path] = None) -> bool:
+    """Whether a whole vLLM/SGLang model is in Hugging Face's cache, judged on disk alone: its config,
+    a tokenizer, every weight file its index names (or, without an index, some weights), and no
+    download left half done. Decides whether the engine can start without asking the Hub."""
+    from huggingface_hub import snapshot_download
+
+    try:
+        path = Path(snapshot_download(repo, revision=revision, local_files_only=True, cache_dir=cache_dir))
+    except Exception:
+        return False
+    if any((path.parent.parent / "blobs").glob("*.incomplete")):
+        return False
+    if not (path / "config.json").is_file():
+        return False
+    if not any((path / name).is_file() for name in TOKENIZER_FILES):
+        return False
+    indexes = list(path.glob("*.index.json"))
+    for index in indexes:
+        try:
+            shards = set(json.loads(index.read_text())["weight_map"].values())
+        except (OSError, ValueError, KeyError, TypeError, AttributeError):
+            return False
+        if not shards or not all((path / shard).is_file() for shard in shards):
+            return False
+    return bool(indexes) or any(path.glob(pattern) for pattern in WEIGHT_PATTERNS)
+
+
+TOKENIZER_FILES = ("tokenizer.json", "tokenizer_config.json", "tokenizer.model", "tekken.json")
+WEIGHT_PATTERNS = ("*.safetensors", "*.bin", "*.pt")
 
 
 def engine_cache_dir() -> Path:
