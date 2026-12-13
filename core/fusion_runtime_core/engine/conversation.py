@@ -102,8 +102,20 @@ class Conversation:
             return
         stored.pop()
         if len(stored) == 1:  # only the user's words are left
-            self._turns.remove(stored)
+            self._turns = [t for t in self._turns if t is not stored]  # this one, not an equal older one
             self._carried_user_text = f"{stored[0].content} {self._carried_user_text}".strip()
+
+    def retract_turn(self, turn: Optional[List[Message]]) -> Optional[str]:
+        """Undo one stored exchange (what add_turn returned): the user wasn't finished, they paused.
+
+        As retract_last_turn, but only that exchange: None, and nothing undone, if it isn't in the
+        history any more (a reply nobody heard was already taken out) or nothing was stored.
+        """
+        if turn is None or not any(t is turn for t in self._turns):
+            return None
+        self._turns = [t for t in self._turns if t is not turn]
+        self._carried_user_text = f"{turn[0].content} {self._carried_user_text}".strip()
+        return turn[0].content
 
     def retract_last_turn(self) -> Optional[str]:
         """Undo the last exchange: the user wasn't finished, they paused.

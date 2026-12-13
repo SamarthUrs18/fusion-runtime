@@ -23,7 +23,7 @@ def _reply(*sentences, start=1000.0):
 
 def test_whole_sentences_heard_and_a_share_of_the_one_cut_into():
     reply = _reply(("Our return policy is simple.", 1.5), ("You can return most items within thirty days.", 2.5))
-    assert reply.heard(1000.0 + 1.5 + 1.25) == "Our return policy is simple. You can return most—"
+    assert reply.heard(1000.0 + 1.5 + 1.25) == "Our return policy is simple. You can return most"
 
 
 def test_all_of_it_when_it_finished_playing_and_none_before_it_started():
@@ -36,7 +36,7 @@ def test_all_of_it_when_it_finished_playing_and_none_before_it_started():
 def test_playback_counts_from_when_the_client_said_it_started():
     reply = _reply(("First sentence here.", 1.0), ("Second sentence here.", 1.0))
     reply.playback_started_at = 1000.8  # the speaker started late
-    assert reply.heard(1001.5) == "First sentence—"  # 0.7 s in, not 1.5 s
+    assert reply.heard(1001.5) == "First sentence"  # 0.7 s in, not 1.5 s
 
 
 def test_a_sentence_still_being_made_is_measured_by_its_length():
@@ -45,7 +45,7 @@ def test_a_sentence_still_being_made_is_measured_by_its_length():
     reply.add_audio(index, 0.5)  # only half a second of it had been made
     reply.first_audio_at = 1000.0
     heard = reply.heard(1000.4)
-    assert heard.endswith("—") and len(heard.split()) < 4
+    assert heard and "—" not in heard and len(heard.split()) < 4
 
 
 def test_after_a_tool_call_only_the_answer_round_is_asked_for():
@@ -105,3 +105,26 @@ def test_a_turn_that_left_the_history_is_not_revised():
     conversation.retract_last_turn()
     conversation.revise_reply(stored, "")  # nothing to do, and no error
     assert conversation.messages_for("x")[1].content == "Hello. x"
+
+
+def test_taking_back_a_turn_takes_back_only_that_one():
+    """13 Dec 2026, a live call: a reply nobody heard was taken out, then the user's carrying on
+    took back "the last turn", which was by then the one before it. The first exchange vanished."""
+    conversation = Conversation("s")
+    conversation.add_turn("Hey, can you hear me?", "Yes, I can.")
+    unheard = conversation.add_turn("My order number is...", "Please give me your order number.")
+    conversation.revise_reply(unheard, "")      # heard none of it: it leaves, its words carry on
+    assert conversation.retract_turn(unheard) is None  # already gone: nothing else is taken back
+    assert [(m.role, m.content) for m in conversation.messages_for("I forgot it.")][1:] == [
+        ("user", "Hey, can you hear me?"), ("assistant", "Yes, I can."),
+        ("user", "My order number is... I forgot it.")]
+
+
+def test_taking_back_a_stored_turn_carries_its_words():
+    conversation = Conversation("s")
+    conversation.add_turn("One.", "First.")
+    second = conversation.add_turn("Two", "Second.")
+    assert conversation.retract_turn(second) == "Two"
+    assert conversation.retract_turn(None) is None
+    assert [m.content for m in conversation.messages_for("and three.")][1:] == ["One.", "First.", "Two and three."]
+

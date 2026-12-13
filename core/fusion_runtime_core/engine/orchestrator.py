@@ -844,6 +844,10 @@ class VoiceEngine:
         # The last reply recorded whole, with its audio record: if the user cuts in while it's still
         # playing, the history keeps only what they heard of it (revised when the next turn starts)
         recorded_reply = None
+        # The exchange the latest turn stored (None if it stored nothing): what a resumed turn
+        # takes back. Not just the newest one: a reply nobody heard leaves no turn behind, and the
+        # newest is then an older exchange the user didn't carry on from.
+        last_stored_turn = None
         round_text_now = ""  # the current tool round's words, for heard_so_far without a speech stage
         turn_numbers = itertools.count(1)  # turn ids when there is no trace to number them
 
@@ -1071,7 +1075,7 @@ class VoiceEngine:
             gap_s = fired_at - last_turn_started
             if not 0 <= gap_s <= window_s:
                 return None
-            retracted = conversation.retract_last_turn()
+            retracted = conversation.retract_turn(last_stored_turn)
             if retracted is None and not conversation.has_carried_text:
                 return None
             if trace is not None:
@@ -1103,9 +1107,10 @@ class VoiceEngine:
 
         async def process_turn(transcript: str) -> AsyncIterator[str]:
             nonlocal first_token, response_buffer, last_bot_text, last_turn_started, last_turn_id, recorded_reply
-            nonlocal round_text_now
+            nonlocal round_text_now, last_stored_turn
             revise_cut_off_reply()
             replaces = resume_previous_turn()
+            last_stored_turn = None
             if replaces is None and conversation.has_carried_text:
                 # The last turn was cut off before the brain said anything (it was thinking), so
                 # its words join this one: that turn is replaced too, however long ago it was.
@@ -1291,6 +1296,14 @@ class VoiceEngine:
                             # (its `finally`) runs as soon as the reply ends, is cut off or the call does.
                             await stream.aclose()
 
+                    if (finish_reason != "interrupted" and barge_in is not None
+                            and barge_in.interrupted.is_set()):
+                        # The caller cut in after the model's last word but before all of it was
+                        # spoken (a short reply still being turned into audio): an interruption all
+                        # the same, so only what they heard is kept, and no tools are run.
+                        barge_in.interrupted.clear()
+                        finish_reason = "interrupted"
+                        yield REPLY_CUT_OFF
                     if finish_reason == "interrupted" or not (offered and tool_calls):
                         break
                     if response_buffer and not response_buffer.endswith((" ", "\n")):
@@ -1323,7 +1336,7 @@ class VoiceEngine:
                 # the history, as they do when the caller cuts in: otherwise the model sees no
                 # record of them when the caller asks again, and a booking is made twice.
                 if steps:
-                    conversation.add_turn(transcript, "", steps=steps)
+                    last_stored_turn = conversation.add_turn(transcript, "", steps=steps)
                 raise
             response_buffer = response_buffer.strip()
             if barge_in is not None:
@@ -1357,7 +1370,8 @@ class VoiceEngine:
                 reply_text = heard_so_far(barge_in.reply.round if steps and barge_in is not None else None)
             else:
                 reply_text = round_text if steps else response_buffer
-            stored = conversation.add_turn(transcript, reply_text, interrupted=interrupted, steps=steps)
+            stored = last_stored_turn = conversation.add_turn(transcript, reply_text, interrupted=interrupted,
+                                                              steps=steps)
             # Recorded whole; if the user cuts in while it's still playing, revised at the next turn
             recorded_reply = (stored, barge_in.reply) if stored is not None and not interrupted and barge_in else None
             response_buffer = ""

@@ -300,6 +300,44 @@ async def test_a_reply_cut_off_while_it_plays_is_remembered_as_far_as_it_was_hea
     assert len(finals) == 1, f"one final reply event per turn, got {finals}"
 
 
+async def test_cutting_in_on_an_unheard_reply_and_carrying_on_keeps_the_earlier_turns():
+    """13 Dec 2026, a live call on a CPU Mac: the reply was written, the user cut in while it was
+    still being made into speech, and kept talking. The turn was logged "completed", and the
+    earlier exchange vanished from the history: the unheard reply was taken out, then carrying on
+    took back the turn before it as well."""
+    asked, events = [], []
+
+    async def brain(messages):
+        asked.append([(m.role, m.content) for m in messages[1:]])
+        yield ("Hello there." if len(asked) == 1 else "Please tell me your order number." if len(asked) == 2
+               else "Okay.")
+
+    engine = VoiceEngine(
+        EngineSettings(turn_detection=TurnSettings(min_silence_ms=400)),
+        stt=FakeSTTRuntime(fake_spec("stt", step_s=0)),
+        llm=BrainLLM(brain),
+        tts=_SlowTTS(fake_spec("tts", step_s=0, sample_rate=16000)),
+    )
+    audio = SPEECH + _silence(4.0) + SPEECH + _silence(0.9) + SPEECH + _silence(4.0)
+    await engine.initialize()
+    try:
+        async for _ in engine.run_pipeline(_mic(audio), system_prompt="s", on_event=events.append):
+            pass
+    finally:
+        await engine.shutdown()
+
+    assert len(asked) == 3, asked
+    first, second, third = asked
+    said_first, said_second = first[-1][1], second[-1][1]
+    assert third[:2] == [("user", said_first), ("assistant", "Hello there.")], third
+    assert third[-1][0] == "user" and third[-1][1].startswith(said_second) and len(third) == 3, third
+    resumed = next(e for e in events if e["type"] == "turn_resumed")
+    interrupted = next(e for e in events if e["type"] == "interrupted")
+    assert resumed["replaces"] == interrupted["turn_id"] and interrupted["heard"] == ""
+    outcomes = [e["summary"].get("outcome") for e in events if e["type"] == "turn.trace"]
+    assert outcomes[:2] == ["completed", "interrupted"], outcomes
+
+
 async def test_the_failure_that_ends_the_conversation_names_its_turn():
     events = []
     with pytest.raises(RuntimeError, match="timed out") as raised:

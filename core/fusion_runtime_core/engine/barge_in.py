@@ -51,7 +51,9 @@ class SpokenReply:
 
         Playback starts when the client said it did (or when the first audio went out, for clients
         that don't say) and runs in real time from there. A sentence the user was in the middle of
-        keeps the share of its words already spoken, ending in a dash.
+        keeps the share of its words already spoken, as they are: no mark where it was cut, as small
+        models repeat one word for word ("assist you,—", 13 Dec 2026). A cut_off flag on the stored
+        message is planned instead.
         """
         start = self.first_audio_at
         if self.playback_started_at is not None and start is not None and self.playback_started_at > start:
@@ -73,7 +75,7 @@ class SpokenReply:
                     words = sentence.text.split()
                     some = words[:int(len(words) * spoken)]
                     if some:
-                        pieces.append(" ".join(some) + "—")
+                        pieces.append(" ".join(some))
                     break
             left -= sentence.audio_s
         return " ".join(pieces)
