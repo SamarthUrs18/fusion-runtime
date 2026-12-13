@@ -60,6 +60,24 @@ def test_audio_that_stops_arriving_is_noticed_by_the_timer():
     assert watch.frame(SPEECH)["event"] == "audio.ok"
 
 
+def test_a_mic_held_back_while_the_agent_talks_is_not_a_dead_one():
+    """13 Dec 2026: `frun talk` holds its mic back while its echo canceller learns the room (and for
+    every reply with --no-aec); the server said "isn't receiving any audio" though the mic was fine."""
+    clock = Clock()
+    watch = AudioWatch(after_s=3.0, clock=clock)
+    watch.frame(SPEECH)
+    clock.now += 1.0
+    watch.agent_playing(True)
+    for _ in range(20):  # 10 s of the agent talking, no frames
+        clock.now += 0.5
+        assert watch.check() is None
+    watch.agent_playing(False)  # the wait starts again from here
+    clock.now += 2.9
+    assert watch.check() is None
+    clock.now += 0.2
+    assert watch.check()["problem"] == "no_audio"
+
+
 def test_off_means_off():
     watch = AudioWatch(after_s=0)
     assert watch.frame(ZEROS) is None and watch.check() is None
@@ -112,6 +130,27 @@ def test_the_caller_is_told_when_their_mic_sends_only_silence(local):
         assert problem["problem"] == "silent_audio" and "muted" in problem["message"]
         ws.send_bytes(SPEECH)
         assert next_text(ws, "audio_ok") == {"type": "audio_ok"}
+
+
+def test_no_warning_while_the_client_says_the_agent_is_playing(local):
+    with local.websocket_connect("/v1/voice/ws") as ws:
+        assert ws.receive_json()["type"] == "config"
+        ws.send_bytes(SPEECH)
+        ws.send_text(json.dumps({"type": "playback", "playing": True}))
+        time.sleep(1.2)  # mic held back for over twice the 0.5 s limit
+        ws.send_text(json.dumps({"type": "playback", "playing": False}))
+        ws.send_bytes(SPEECH)
+        for _ in range(15):  # then a muted mic, so something is reported and the test can stop
+            ws.send_bytes(ZEROS)
+            time.sleep(0.05)
+        seen = []
+        while not seen or seen[-1].get("problem") != "silent_audio":
+            message = ws.receive()
+            if message.get("text"):
+                event = json.loads(message["text"])
+                if event.get("type") in ("audio_problem", "audio_ok"):
+                    seen.append(event)
+        assert [e.get("problem") for e in seen] == ["silent_audio"], seen
 
 
 # ---- phone lines: a dead one is hiss, not zeros ------------------------------------------------

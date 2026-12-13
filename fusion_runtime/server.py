@@ -897,6 +897,7 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                     playing = bool(msg.get("playing"))
                     barge_in.set_playing(playing)
                     budget.agent_playing(playing)
+                    hearing.agent_playing(playing)  # a mic held back while the agent talks isn't a dead one
                     turn = trace.responding
                     if playing and turn is not None and "playback_started" not in turn.marks:
                         turn.mark("playback_started")

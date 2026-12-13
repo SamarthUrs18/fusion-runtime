@@ -56,6 +56,7 @@ class AudioWatch:
         self.quiet_after_s = quiet_after_s
         self._clock = clock
         self._last_frame = clock()  # from the start: no frame at all for a while is a problem too
+        self._agent_playing = False
         self._zeros_since: Optional[float] = None
         self._quiet_since: Optional[float] = None
         self.peak_rms = 0.0
@@ -100,9 +101,20 @@ class AudioWatch:
             return self._end(now)
         return None
 
+    def agent_playing(self, playing: bool) -> None:
+        """The client says whether the agent's voice is coming out of its speaker.
+
+        A client may hold its mic back meanwhile: `frun talk` does while its echo canceller learns
+        the room, and for every reply with echo cancellation off. No frames then isn't a dead
+        connection (the client is talking to us), so the wait for audio starts again when the
+        agent stops (13 Dec 2026: "isn't receiving any audio" during the first reply, mic fine).
+        """
+        self._agent_playing = playing
+        self._last_frame = self._clock()
+
     def check(self) -> Optional[Dict]:
         """Called on a timer: frames that stopped arriving can't report themselves."""
-        if not self.enabled:
+        if not self.enabled or self._agent_playing:
             return None
         now = self._clock()
         quiet = now - self._last_frame
