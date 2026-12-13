@@ -447,8 +447,19 @@ def test_version_comes_only_from_pyproject():
     assert server_app.version == declared
 
 
+def _gpu_machine(monkeypatch, present: bool):
+    """Whether frun up sees nvidia-smi, whatever machine the tests run on."""
+    import shutil
+
+    real = shutil.which
+    monkeypatch.setattr("fusion_runtime.cli.up.shutil.which",
+                        lambda name, *a, **kw: ("/usr/bin/nvidia-smi" if present else None)
+                        if name == "nvidia-smi" else real(name, *a, **kw))
+
+
 def test_up_passes_log_settings_to_the_server(monkeypatch):
     _all_models_installed(monkeypatch)
+    _gpu_machine(monkeypatch, present=False)  # a GPU adds a note (the test below)
     calls = _record_uvicorn(monkeypatch)
     monkeypatch.setattr("fusion_runtime.cli._checks.port_in_use", lambda host, port: False)
     monkeypatch.delenv("FUSION_CONFIG", raising=False)  # not a legal profile name
@@ -471,6 +482,43 @@ def test_up_passes_log_settings_to_the_server(monkeypatch):
     assert [e.name for e in sink.events] == ["frun.up", "logs.content_on"]
     assert sink.events[0].attrs["log_content"] is True and sink.events[1].level == "warning"
     assert "writes what users say" in sink.events[1].attrs["hint"]
+
+
+def test_up_json_logs_stay_all_json_on_a_gpu_machine(monkeypatch):
+    # On a GPU, with the LLM in this process, frun up says it suits about 4 callers. That was a plain
+    # line even with --log-format json, so a container's log wasn't all JSON (found on a 4090 pod).
+    _all_models_installed(monkeypatch)
+    _gpu_machine(monkeypatch, present=True)
+    _record_uvicorn(monkeypatch)
+    monkeypatch.setattr("fusion_runtime.cli._checks.port_in_use", lambda host, port: False)
+    monkeypatch.delenv("FUSION_CONFIG", raising=False)
+    for var, value in (("FUSION_LOG_FORMAT", "json"), ("FUSION_LOG_LEVEL", "info"), ("FUSION_LOG_CONTENT", "0")):
+        monkeypatch.setenv(var, value)  # frun up sets them: this puts them back after
+    from fusion_runtime.telemetry import ListSink, telemetry
+
+    sink = ListSink()
+    telemetry.add_sink(sink)
+    try:
+        result = runner.invoke(app, ["up", "--log-format", "json"])
+    finally:
+        telemetry.remove_sink(sink)
+    assert result.exit_code == 0, result.output
+    assert all(json.loads(line) for line in result.output.splitlines() if line.strip())
+    note = next(e for e in sink.events if e.name == "llm.in_process")
+    assert "about 4 callers" in note.attrs["message"] and "\n" not in note.attrs["message"]
+
+
+def test_up_says_the_gpu_note_as_a_line_without_json_logs(monkeypatch):
+    _all_models_installed(monkeypatch)
+    _gpu_machine(monkeypatch, present=True)
+    _record_uvicorn(monkeypatch)
+    monkeypatch.setattr("fusion_runtime.cli._checks.port_in_use", lambda host, port: False)
+    monkeypatch.delenv("FUSION_CONFIG", raising=False)
+    for var, value in (("FUSION_LOG_FORMAT", "pretty"), ("FUSION_LOG_LEVEL", "info"), ("FUSION_LOG_CONTENT", "0")):
+        monkeypatch.setenv(var, value)  # frun up sets them: this puts them back after
+    result = runner.invoke(app, ["up", "--log-format", "pretty"])
+    assert result.exit_code == 0, result.output
+    assert "Note: the LLM runs inside this process" in result.output
 
 
 def test_up_defaults_keep_content_out_of_logs(monkeypatch):

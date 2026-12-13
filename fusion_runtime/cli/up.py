@@ -125,6 +125,14 @@ def up(
         # Same reading as the server's (telemetry.configure_from_env); anything else stays off
         log_content = (os.environ.get("FUSION_LOG_CONTENT") or "").strip().lower() in ("1", "true", "yes")
 
+    def say(event: str, text: str, severity: str = "warning") -> None:
+        """A start-up notice: a plain line, or one event with --log-format json, so that a
+        container's log stays all JSON (the GPU notes used to be the one plain line in it)."""
+        if log_format is LogFormat.json:
+            _json_event(event, level=log_level.value, severity=severity, message=" ".join(text.split()))
+        else:
+            typer.echo(text)
+
     from fusion_runtime.cli._checks import missing_models, port_answers_over_ipv6, port_in_use
     from fusion_runtime.config import (
         ACCEPTED_KEYS_ENV,
@@ -221,13 +229,13 @@ def up(
                     f"{launch.engine.display} and this server would both use port {port}. "
                     f"Use another: frun up --port {port + 1}")
             if llm_server.already_serving(launch):
-                typer.echo(f"LLM: {launch.engine.display} is already running at {launch.base_url} "
-                           f"with {launch.model_name}; using it as it is")
+                say("llm_server.already_running", f"LLM: {launch.engine.display} is already running at "
+                    f"{launch.base_url} with {launch.model_name}; using it as it is", severity="info")
                 launch = None
             else:
                 gpu = llm_server.read_gpu()
                 for warning in llm_server.check_gpu_memory(launch, gpu, llm_server.speech_gb(profile)):
-                    typer.echo(f"Warning: {warning}")
+                    say("gpu.memory_short", f"Warning: {warning}")
                 if gpu is not None:
                     launch.notes.append(f"GPU {gpu.index}: {gpu.name}, {gpu.free_gb:.1f} of {gpu.total_gb:.1f} GB free; "
                                         f"{launch.engine.display} takes {launch.gpu_memory:.0%}")
@@ -236,17 +244,18 @@ def up(
             raise typer.Exit(1)
     if os.getenv("FUSION_IMAGE") == "gpu" and not shutil.which("nvidia-smi"):
         # The NVIDIA container toolkit puts nvidia-smi in a container started with a GPU
-        typer.echo("Warning: this is fusion's GPU image, but the container has no NVIDIA GPU, so speech runs\n"
-                   "  slowly on the CPU and the vLLM container can't start. On a GPU machine, start it with\n"
-                   "  --gpus all (or docker/docker-compose.gpu.yml). On a laptop, use the CPU image:\n"
-                   "  ghcr.io/samarthurs18/fusion-runtime:cpu (docker/docker-compose.yml)")
+        say("gpu.missing", "Warning: this is fusion's GPU image, but the container has no NVIDIA GPU, so speech runs\n"
+            "  slowly on the CPU and the vLLM container can't start. On a GPU machine, start it with\n"
+            "  --gpus all (or docker/docker-compose.gpu.yml). On a laptop, use the CPU image:\n"
+            "  ghcr.io/samarthurs18/fusion-runtime:cpu (docker/docker-compose.yml)")
     if _runs_in_process(llm) and shutil.which("nvidia-smi"):
-        typer.echo("Note: the LLM runs inside this process, which suits about 4 callers at once. For more,\n"
-                   "  run it on vLLM or SGLang: LLM(\"vllm:hf:<org>/<model>\"), and frun up starts it "
-                   "(https://fusion-runtime.dev/docs#callers)")
+        say("llm.in_process", "Note: the LLM runs inside this process, which suits about 4 callers at once. For more,\n"
+            "  run it on vLLM or SGLang: LLM(\"vllm:hf:<org>/<model>\"), and frun up starts it "
+            "(https://fusion-runtime.dev/docs#callers)", severity="info")
 
     if host in ("127.0.0.1", "localhost") and port_answers_over_ipv6(port):
-        typer.echo(
+        say(
+            "port.taken_over_ipv6",
             f"Warning: another program is listening on port {port} over IPv6. This server uses IPv4, but\n"
             f"  clients that use the name \"localhost\" may reach that program instead. Find it with:\n"
             f"  lsof -nP -iTCP:{port} -sTCP:LISTEN     (or use: frun up --port {port + 1})"
