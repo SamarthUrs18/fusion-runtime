@@ -87,3 +87,100 @@ class TestMicMeter:
         lines = [line for line in capsys.readouterr().out.splitlines() if line.strip()]
         assert len(lines) == 2  # "listening", then "bot talking"
         assert "\r" not in "".join(lines)
+
+
+def _bare_client(audio=None):
+    from fusion_runtime.cli._talk_client import VoiceChatClient
+
+    client = VoiceChatClient.__new__(VoiceChatClient)
+    client.uri, client.key, client.verbose = "ws://127.0.0.1:1/v1/voice/ws", None, False
+    client.replies, client.reporter = ReplyGate(), PlaybackReporter()
+    client._last_meter, client._last_state, client.redraws = 0.0, None, False
+    client.audio = audio
+    return client
+
+
+class TestInterruptedShowsWhatWasHeard:
+    """The reply's text can be printed before its audio plays; when the caller cuts in, the
+    client says how much of it they heard (13 Dec 2026: a reply printed whole was never heard)."""
+
+    class _Audio:
+        def flush(self):
+            pass
+
+    def test_the_part_heard(self, capsys):
+        _bare_client(self._Audio())._handle_server_message(
+            {"type": "interrupted", "turn_id": "t2", "heard": "Our return policy is"})
+        assert "you heard: Our return policy is" in capsys.readouterr().out
+
+    def test_none_of_it(self, capsys):
+        _bare_client(self._Audio())._handle_server_message({"type": "interrupted", "turn_id": "t2", "heard": ""})
+        assert "you heard none of it" in capsys.readouterr().out
+
+    def test_a_server_that_doesnt_say(self, capsys):
+        _bare_client(self._Audio())._handle_server_message({"type": "interrupted"})
+        assert "heard" not in capsys.readouterr().out
+
+
+async def test_ctrl_c_ends_talk_without_tracebacks(monkeypatch):
+    """13 Dec 2026: Ctrl+C in `frun talk` printed "Task exception was never retrieved" twice, one
+    ConnectionClosedOK each for the sending and the receiving half."""
+    import asyncio
+    import gc
+    import time
+
+    import websockets
+    from websockets.exceptions import ConnectionClosedOK
+
+    class Socket:
+        def __init__(self):
+            self.closed, self.config_sent = asyncio.Event(), False
+
+        async def __aenter__(self):
+            return self
+
+        async def __aexit__(self, *exc):
+            self.closed.set()
+
+        async def recv(self):
+            if not self.config_sent:
+                self.config_sent = True
+                return json.dumps({"type": "config"})
+            await self.closed.wait()
+            raise ConnectionClosedOK(None, None)
+
+        async def send(self, data):
+            if self.closed.is_set():
+                raise ConnectionClosedOK(None, None)
+
+    class Audio:
+        echo_cancellation, bot_audible = True, False
+
+        def start(self):
+            pass
+
+        def stop(self):
+            pass
+
+        def read(self, timeout):
+            time.sleep(0.01)
+
+    monkeypatch.setattr(websockets, "connect", lambda *a, **k: Socket())
+    loop = asyncio.get_running_loop()
+    problems = []
+    loop.set_exception_handler(lambda _loop, context: problems.append(context))
+    try:
+        run = asyncio.create_task(_bare_client(Audio()).run())
+        await asyncio.sleep(0.2)
+        run.cancel()  # what asyncio.run does on Ctrl+C
+        with pytest.raises(asyncio.CancelledError):
+            await run
+        await asyncio.sleep(0.05)
+        leftovers = [t for t in asyncio.all_tasks() if t is not asyncio.current_task()
+                     and t.get_coro().__qualname__.startswith("VoiceChatClient.")]
+        assert leftovers == [], f"still running after Ctrl+C: {leftovers}"
+        gc.collect()
+        await asyncio.sleep(0)
+    finally:
+        loop.set_exception_handler(None)
+    assert problems == []

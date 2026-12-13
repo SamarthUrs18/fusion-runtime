@@ -162,7 +162,14 @@ class VoiceChatClient:
                     task.cancel()
                 for task in done:
                     task.result()  # surface whatever ended the session
+            except websockets.ConnectionClosedOK:
+                pass  # the server ended the call normally
             finally:
+                # Ctrl+C lands here too: stop both halves and collect how they ended, or asyncio
+                # prints each one's "connection closed" as an unretrieved exception on the way out.
+                for task in tasks:
+                    task.cancel()
+                await asyncio.gather(*tasks, return_exceptions=True)
                 self.audio.stop()
 
     async def _send(self, ws):
@@ -234,6 +241,9 @@ class VoiceChatClient:
             flush_ms = (time.perf_counter() - started) * 1000
             self.replies.on_interrupted()
             print(f"\n⏹  (you interrupted — bot stopped, speaker cleared in {flush_ms:.1f} ms)")
+            if "heard" in msg:  # what you heard of the reply; only that is kept in the conversation
+                heard = msg["heard"].strip()
+                print(f"   you heard: {heard}" if heard else "   you heard none of it")
         elif mtype == "echo_discarded":
             # The server decided a "user" turn was really the bot's own voice
             # and dropped it. Shown so a wrong call is visible too.
