@@ -9,11 +9,14 @@
 # lives there. So each run:
 #
 #   1. installs fusion if the container lost it,
-#   2. makes sure Kokoro will run on the GPU (onnxruntime ships a CPU and a GPU
-#      build under one import name; with both installed the CPU one can win,
-#      silently, and every TTS number measured after that is wrong),
+#   2. pulls the models, then makes sure Kokoro runs on the GPU by opening its
+#      model there (onnxruntime ships a CPU and a GPU build under one import name;
+#      with both installed the CPU one can win, and a GPU build made for another
+#      CUDA falls back to the CPU: both silently, and every TTS number measured
+#      after that is wrong),
 #   3. starts the LLM server (vLLM, or SGLang with ENGINE=sglang) unless it is
-#      already answering,
+#      already answering, with vLLM's usage statistics off and, the model being
+#      on disk by then, without asking the Hugging Face Hub about it,
 #   4. starts fusion with a key, the pod's public origin, and limits a
 #      load test won't trip over.
 #
@@ -49,6 +52,8 @@ ORT_CUDA_INDEX="https://aiinfra.pkgs.visualstudio.com/PublicPackages/_packaging/
 
 export FUSION_MODEL_DIR="${FUSION_MODEL_DIR:-$WORKSPACE/models}"
 export ORT_DISABLE_TELEMETRY="${ORT_DISABLE_TELEMETRY:-1}"  # onnxruntime's Microsoft usage telemetry off; blank counts as off
+export VLLM_NO_USAGE_STATS="${VLLM_NO_USAGE_STATS:-1}"      # vLLM reports usage to stats.vllm.ai unless this is 1
+export HF_HUB_DISABLE_TELEMETRY="${HF_HUB_DISABLE_TELEMETRY:-1}"
 # Always ours: Runpod's templates set HF_HOME to /workspace, which may be a volume that can't
 # hold Hugging Face's cache (it uses symlinks), and the model then fails after a 5 GB download.
 export HF_HOME="$WORKSPACE/hf"
@@ -135,7 +140,13 @@ else
 fi
 export LD_LIBRARY_PATH="$(cuda_libs)${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
 
-# ---- 2. Kokoro on the GPU ---------------------------------------------------------------------
+# ---- 2. the models, and Kokoro on the GPU -----------------------------------------------------
+# Before the engine starts: left to it, the first start spends 5-15 minutes downloading with no
+# progress shown. The engine's model goes into HF_HOME, where it looks; the agent's speech models too.
+step "models"
+frun models pull "$AGENT" "vllm:hf:$LLM_MODEL"
+
+# Now that the models are here, open Kokoro's own model (checking the package isn't enough)
 step "Kokoro on the GPU"
 kokoro_device() {
   # Open Kokoro's own model with the GPU provider and ask onnxruntime what it actually used.
@@ -154,26 +165,23 @@ print("gpu" if session.get_providers()[0] == "CUDAExecutionProvider" else "cuda-
 EOF
 }
 device="$(kokoro_device)"
-if [[ "$device" == cpu-build* ]]; then
-  echo "onnxruntime is the CPU build ($device); replacing it with the GPU build"
+if [[ "$device" == cpu-build* || "$device" == cuda-failed ]]; then
+  # cuda-failed: usually a GPU build made for CUDA 13 next to the CUDA 12 libraries (PyPI's from
+  # 1.27 on). Microsoft's CUDA 12 feed has the build that matches them.
+  echo "onnxruntime can't run Kokoro on the GPU ($device); installing the CUDA 12 GPU build"
   python -m pip uninstall -y -q onnxruntime onnxruntime-gpu || true
   python -m pip install -q --no-cache-dir --force-reinstall --no-deps onnxruntime-gpu --index-url "$ORT_CUDA_INDEX"
   device="$(kokoro_device)"
 fi
 case "$device" in
   gpu)         echo "Kokoro opens on CUDA" ;;
-  no-model)    echo "Kokoro isn't downloaded yet; the GPU build is in place and fusion checks again at startup" ;;
-  cuda-failed) fail "onnxruntime has the GPU build but couldn't start CUDA (usually a cuDNN/CUDA mismatch).
+  no-model)    echo "this agent doesn't use Kokoro; nothing to check" ;;
+  cuda-failed) fail "onnxruntime's CUDA 12 GPU build still couldn't start CUDA (usually a cuDNN/CUDA mismatch).
   Check: python -c \"import onnxruntime as o; print(o.__version__)\"  and  nvidia-smi" ;;
   *)           fail "onnxruntime is still the CPU build after reinstalling ($device)" ;;
 esac
 
 # ---- 3. the LLM server ------------------------------------------------------------------------
-# Before the engine starts: left to it, the first start spends 5-15 minutes downloading with no
-# progress shown. The engine's model goes into HF_HOME, where it looks; the agent's speech models too.
-step "models"
-frun models pull "$AGENT" "vllm:hf:$LLM_MODEL"
-
 step "$ENGINE ($LLM_MODEL on port $LLM_PORT)"
 # Only one engine fits next to speech on a 24 GB card: stop the other one if it's running.
 other_match="vllm serve"; [[ "$ENGINE" == vllm ]] && other_match="sglang.launch_server"
@@ -199,9 +207,10 @@ else
     serve=(python -m sglang.launch_server --model-path "$LLM_MODEL" --host 127.0.0.1 --port "$LLM_PORT"
            --tool-call-parser "$TOOL_PARSER" --mem-fraction-static 0.6 --context-length 4096)
   fi
-  PATH="$ENGINE_ENV/bin:$PATH" nohup "${serve[@]}" > "$WORKSPACE/$ENGINE.log" 2>&1 &
+  # The model was pulled above, so the engine needn't ask the Hugging Face Hub about it on every start
+  HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}" PATH="$ENGINE_ENV/bin:$PATH" nohup "${serve[@]}" > "$WORKSPACE/$ENGINE.log" 2>&1 &
   engine_pid=$!
-  echo "starting (log: $WORKSPACE/$ENGINE.log); a first start downloads the model and compiles kernels"
+  echo "starting (log: $WORKSPACE/$ENGINE.log); a first start compiles kernels"
   for _ in $(seq 180); do                       # up to 15 minutes: SGLang's first compile is slow
     curl -fs "localhost:$LLM_PORT/health" >/dev/null 2>&1 && break
     kill -0 "$engine_pid" 2>/dev/null || { tail -20 "$WORKSPACE/$ENGINE.log"; fail "$ENGINE exited while starting (above)"; }

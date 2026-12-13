@@ -54,13 +54,16 @@ fusion-runtime = "fusion_runtime.cli:main"
 # ("llama-cpp-python[cuda]" was listed here and quietly installed a CPU build,
 # since that extra doesn't exist.)
 cuda = [
-    # Capped below 1.30: from there onnxruntime-gpu is built against CUDA 13,
-    # while the libraries below are CUDA 12.8. Installed together, the CUDA
-    # provider fails to load ("libcublas.so.13: cannot open shared object file")
-    # and onnxruntime falls back to the CPU *silently* — text-to-speech then
-    # takes seconds instead of milliseconds on a machine with a GPU sitting idle.
-    # Newer CUDA 12 builds exist on Microsoft's own feed, see the README.
-    "onnxruntime-gpu>=1.18.0,<1.30",
+    # Capped below 1.27: PyPI's onnxruntime-gpu is built against CUDA 13 from
+    # 1.27 on (1.26.0 is the last CUDA 12 build there), while the libraries below
+    # are CUDA 12.8. Installed together, the CUDA provider fails to load
+    # ("libcublasLt.so.13: cannot open shared object file") and onnxruntime falls
+    # back to the CPU *silently*: text-to-speech then takes seconds instead of
+    # milliseconds on a machine with a GPU sitting idle. (The cap was <1.30 until
+    # a 4090 pod showed 1.29 doing exactly this.) Newer CUDA 12 builds are on
+    # Microsoft's own feed, which the GPU image uses. `frun doctor` opens a model
+    # on the GPU to check.
+    "onnxruntime-gpu>=1.18.0,<1.27",
     # The CUDA 12.8 libraries Whisper (CTranslate2: cuBLAS, cuDNN) and Kokoro
     # (onnxruntime: also cuFFT, cuRAND) load. torch used to bring these; these
     # are the exact versions torch 2.9.1 installed, the set every GPU number so

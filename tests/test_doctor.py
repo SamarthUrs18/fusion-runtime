@@ -179,3 +179,51 @@ def test_cuda_libraries_that_load_pass(monkeypatch):
 def test_no_cuda_check_without_an_nvidia_driver(monkeypatch):
     monkeypatch.setattr(_checks, "_nvidia_driver", lambda: False)
     assert _checks.check_cuda_libraries() == []
+
+
+# ---- onnxruntime on the GPU (Kokoro) ---------------------------------------------------------
+# Found on a 4090 pod: "CUDA libraries load" passed while Kokoro ran on the CPU, because PyPI's
+# onnxruntime-gpu 1.29 is built for CUDA 13 and the cuda extra's libraries are CUDA 12.
+
+def _onnxruntime(monkeypatch, version="1.26.0", on_gpu=True, cpu_build=False, both=False, not_found=()):
+    _linux_with_nvidia(monkeypatch, loads=set(_checks.CUDA_LIBRARIES.values()))
+    provider = None if cpu_build else "/x/capi/libonnxruntime_providers_cuda.so"
+    monkeypatch.setattr(_checks, "_onnxruntime_on_gpu", lambda: (version, on_gpu and not cpu_build, provider))
+    monkeypatch.setattr(_checks, "_both_onnxruntimes", lambda: both)
+    monkeypatch.setattr(_checks, "_not_found", lambda library: list(not_found))
+
+
+def test_a_gpu_build_made_for_cuda_13_is_named(monkeypatch):
+    _onnxruntime(monkeypatch, version="1.29.0", on_gpu=False,
+                 not_found=("libcublasLt.so.13", "libcublas.so.13", "libcudart.so.13"))
+    (result,) = _checks.check_onnxruntime_gpu()
+    assert result.status == FAIL and "1.29.0 falls back to the CPU" in result.message
+    assert "built for CUDA 13" in result.message and "libcublasLt.so.13" in result.message
+    assert '"onnxruntime-gpu>=1.18,<1.27"' in result.fix and "pip uninstall -y onnxruntime" in result.fix
+
+
+def test_the_cpu_build_winning_the_shared_folder_is_named(monkeypatch):
+    _onnxruntime(monkeypatch, version="1.32.0", cpu_build=True, both=True)
+    (result,) = _checks.check_onnxruntime_gpu()
+    assert result.status == FAIL and "CPU build" in result.message and "both installed" in result.message
+
+
+def test_kokoro_on_the_gpu_passes_and_both_builds_installed_is_a_warning(monkeypatch):
+    _onnxruntime(monkeypatch)
+    assert [r.status for r in _checks.check_onnxruntime_gpu()] == [OK]
+    _onnxruntime(monkeypatch, both=True)
+    assert [r.status for r in _checks.check_onnxruntime_gpu()] == [OK, WARN]
+
+
+def test_no_onnxruntime_gpu_check_without_cuda_libraries_or_a_driver(monkeypatch):
+    _linux_with_nvidia(monkeypatch, loads=set())  # check_cuda_libraries reports these
+    assert _checks.check_onnxruntime_gpu() == []
+    monkeypatch.setattr(_checks, "_nvidia_driver", lambda: False)
+    assert _checks.check_onnxruntime_gpu() == []
+
+
+def test_the_tiny_model_opens():
+    import onnxruntime
+
+    session = onnxruntime.InferenceSession(_checks._TINY_MODEL, providers=["CPUExecutionProvider"])
+    assert session.get_providers() == ["CPUExecutionProvider"]

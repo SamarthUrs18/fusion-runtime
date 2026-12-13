@@ -238,6 +238,93 @@ def check_cuda_libraries() -> List[CheckResult]:
                         CUDA_EXTRA_FIX)]
 
 
+# onnxruntime runs Kokoro (and voice detection). On an NVIDIA GPU it can quietly run them on the
+# CPU in two ways: the CPU build won the install folder both builds share (core asks for
+# `onnxruntime`, the cuda extra for `onnxruntime-gpu`), or the GPU build was made for another CUDA
+# than the libraries beside it (PyPI's onnxruntime-gpu is CUDA 13 from 1.27; the cuda extra's
+# libraries are CUDA 12). Found on a 4090 pod: "CUDA libraries load" passed while Kokoro ran on
+# the CPU. So this opens a model on the GPU, as Kokoro does, and reads what onnxruntime used.
+ONNXRUNTIME_GPU_FIX = ('pip uninstall -y onnxruntime && pip install --force-reinstall --no-deps '
+                       '"onnxruntime-gpu>=1.18,<1.27"   (the README: "On an NVIDIA GPU")')
+# A one-node ONNX model (y = Identity(x), opset 13), made with onnx 1.17: enough to open a session
+_TINY_MODEL = bytes.fromhex(
+    "08081206667573696f6e3a370a100a017812017922084964656e746974791201675a0f0a0178120a0a0808011204"
+    "0a020801620f0a0179120a0a08080112040a02080142040a00100d")
+
+
+def _onnxruntime_on_gpu() -> Optional[tuple]:
+    """(version, whether a session opens on CUDA, the CUDA provider library), or None without onnxruntime."""
+    try:
+        with quiet_native_output():
+            import onnxruntime
+
+            onnxruntime.set_default_logger_severity(4)  # its fall-back is an error log; the result says it
+            if "CUDAExecutionProvider" not in onnxruntime.get_available_providers():
+                return onnxruntime.__version__, False, None
+            session = onnxruntime.InferenceSession(
+                _TINY_MODEL, providers=["CUDAExecutionProvider", "CPUExecutionProvider"])
+            on_gpu = session.get_providers()[0] == "CUDAExecutionProvider"
+    except ImportError:
+        return None
+    provider = Path(onnxruntime.__file__).parent / "capi" / "libonnxruntime_providers_cuda.so"
+    return onnxruntime.__version__, on_gpu, provider
+
+
+def _not_found(library: Path) -> List[str]:
+    """The libraries `ldd` can't find for this one (best effort: [] when ldd can't say)."""
+    try:
+        out = subprocess.run(["ldd", str(library)], capture_output=True, text=True, timeout=10).stdout
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [line.split("=>")[0].strip() for line in out.splitlines() if "not found" in line]
+
+
+def _both_onnxruntimes() -> bool:
+    from importlib import metadata
+
+    def installed(name: str) -> bool:
+        try:
+            metadata.version(name)
+            return True
+        except metadata.PackageNotFoundError:
+            return False
+
+    return installed("onnxruntime") and installed("onnxruntime-gpu")
+
+
+def check_onnxruntime_gpu() -> List[CheckResult]:
+    """On Linux with an NVIDIA driver: does onnxruntime run Kokoro on the GPU?"""
+    if not sys.platform.startswith("linux") or not _nvidia_driver():
+        return []
+    if any(not _loads(library) for library in CUDA_LIBRARIES.values()):
+        return []  # check_cuda_libraries says what's missing; nothing can open on CUDA without them
+    state = _onnxruntime_on_gpu()
+    if state is None:
+        return []  # not installed: the library checks say so
+    version, on_gpu, provider = state
+    both = _both_onnxruntimes()
+    if provider is None:
+        why = " (onnxruntime and onnxruntime-gpu are both installed, and the CPU one won)" if both else ""
+        return [CheckResult(FAIL, f"onnxruntime {version} is the CPU build{why}: Kokoro runs on the CPU",
+                            ONNXRUNTIME_GPU_FIX)]
+    if not on_gpu:
+        missing = _not_found(provider)
+        if any(name.endswith(".so.13") for name in missing):
+            why = f"it's built for CUDA 13 ({', '.join(missing)} missing), and the cuda extra's libraries are CUDA 12"
+        elif missing:
+            why = f"{', '.join(missing)} missing"
+        else:
+            why = "its CUDA provider didn't load"
+        return [CheckResult(FAIL, f"onnxruntime-gpu {version} falls back to the CPU: {why}. Kokoro runs on the CPU",
+                            ONNXRUNTIME_GPU_FIX)]
+    results = [CheckResult(OK, f"onnxruntime-gpu {version} opens on CUDA: Kokoro runs on the GPU")]
+    if both:
+        results.append(CheckResult(
+            WARN, "onnxruntime and onnxruntime-gpu are both installed and share one folder: "
+                  "upgrading either can bring the CPU build back", ONNXRUNTIME_GPU_FIX))
+    return results
+
+
 def _cuda_device_count() -> int:
     try:
         with quiet_native_output():
@@ -408,7 +495,7 @@ def check_audio() -> List[CheckResult]:
 SECTIONS: List[tuple] = [
     ("System", [check_python, check_machine, check_disk, check_port]),
     ("Libraries", [check_silero_loads, check_engines]),
-    ("Acceleration", [check_acceleration, check_cuda_libraries]),
+    ("Acceleration", [check_acceleration, check_cuda_libraries, check_onnxruntime_gpu]),
     ("Models", [check_models]),
     ("LLM endpoint", [check_llm_endpoint]),
     ("Audio (for frun talk)", [check_audio]),

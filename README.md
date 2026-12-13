@@ -42,12 +42,15 @@ The first install can sit quiet for a few minutes: where there's no ready-made l
 machine, pip builds it. That's normal.
 
 **On an NVIDIA GPU** (Linux), install the `cuda` extra too. It brings the CUDA 12.8 libraries
-Whisper and Kokoro run on (cuBLAS, cuDNN, cuFFT, cuRAND), and they go first on the library path:
+Whisper and Kokoro run on (cuBLAS, cuDNN, cuFFT, cuRAND) and onnxruntime's GPU build. fusion
+also asks for the CPU build, and the two share one folder, so keep only the GPU one (else Kokoro
+can quietly run on the CPU). Then put the libraries first on the library path:
 
 ```bash
 pip install "fusion-runtime[cuda]"
+pip uninstall -y onnxruntime && pip install --force-reinstall --no-deps "onnxruntime-gpu>=1.18,<1.27"
 export LD_LIBRARY_PATH="$(python -c "import glob, os, site; print(':'.join(sorted(glob.glob(os.path.join(site.getsitepackages()[0], 'nvidia', '*', 'lib')))))")${LD_LIBRARY_PATH:+:$LD_LIBRARY_PATH}"
-frun doctor      # checks they load
+frun doctor      # checks the libraries load and Kokoro opens on the GPU
 ```
 
 The GPU Docker image and `scripts/pod_start.sh` do both for you.
