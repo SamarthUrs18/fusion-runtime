@@ -161,6 +161,8 @@ def test_memory_settings_become_llama_arguments():
     from fusion_runtime.runtimes.llama_cpp.llm import llama_kwargs
 
     plain = llama_kwargs({})
+    threads = plain.pop("n_threads")
+    assert plain.pop("n_threads_batch") == threads >= 1  # the tests below cover threads
     assert plain == {"n_ctx": 4096, "n_gpu_layers": -1, "n_batch": 512, "verbose": False}
 
     tuned = llama_kwargs({"n_ctx": 8192, "kv_cache_type": "q8_0", "use_mlock": True, "seed": 7,
@@ -177,3 +179,36 @@ def test_memory_settings_become_llama_arguments():
                              ({"llama_kwargs": {"model_path": "x"}}, "can't set model_path")):
         with pytest.raises(InvalidRequest, match=message):
             llama_kwargs(options)
+
+
+# ---- threads: never more than the CPUs the container may use ---------------------------------
+# A pod limited to 10 CPUs on a 64-CPU host: llama-cpp-python read the prompt with 64 threads
+# (its n_threads_batch default is os.cpu_count()), and every reply took ~35 s instead of 0.06 s.
+
+def test_threads_for_the_prompt_match_threads_for_generating(monkeypatch):
+    from fusion_runtime.runtimes.llama_cpp import llm as llama_llm
+    from fusion_runtime.runtimes.llama_cpp.llm import llama_kwargs
+
+    monkeypatch.setattr(llama_llm, "usable_cpus", lambda: 10)
+    assert (llama_kwargs({"n_threads": 8})["n_threads"], llama_kwargs({"n_threads": 8})["n_threads_batch"]) == (8, 8)
+    assert llama_kwargs({"n_threads": 32})["n_threads_batch"] == 10  # capped by what the container may use
+    assert llama_kwargs({})["n_threads"] == 10
+
+
+def test_a_containers_cpu_limit_is_read(tmp_path):
+    from fusion_runtime.runtimes.llama_cpp.llm import cgroup_cpu_quota, usable_cpus
+
+    v2 = tmp_path / "v2"
+    v2.mkdir()
+    (v2 / "cpu.max").write_text("1020000 100000\n")
+    assert cgroup_cpu_quota(str(v2)) == 10.2 and usable_cpus(str(v2)) <= 10
+    (v2 / "cpu.max").write_text("max 100000\n")
+    assert cgroup_cpu_quota(str(v2)) is None
+    v1 = tmp_path / "v1" / "cpu"
+    v1.mkdir(parents=True)
+    (v1 / "cpu.cfs_quota_us").write_text("200000\n")
+    (v1 / "cpu.cfs_period_us").write_text("100000\n")
+    assert cgroup_cpu_quota(str(tmp_path / "v1")) == 2.0 and usable_cpus(str(tmp_path / "v1")) <= 2
+    (v1 / "cpu.cfs_quota_us").write_text("-1\n")
+    assert cgroup_cpu_quota(str(tmp_path / "v1")) is None
+    assert cgroup_cpu_quota(str(tmp_path / "nothing")) is None

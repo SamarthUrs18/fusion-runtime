@@ -28,7 +28,10 @@ Options:
     llama_kwargs      anything else, passed to llama_cpp.Llama as it is
 """
 import asyncio
+import math
+import os
 import threading
+from pathlib import Path
 from typing import Any, AsyncIterator, Dict, Optional
 
 from fusion_runtime.contract import (
@@ -202,6 +205,37 @@ class LlamaCppLLM(LLMRuntime):
             stop.set()  # finished, failed, or abandoned mid-reply: stop decoding
 
 
+def usable_cpus(cgroup_root: str = "/sys/fs/cgroup") -> int:
+    """The CPUs this process may really use: its CPU affinity, capped by a container's CPU quota.
+    os.cpu_count() reports the host's CPUs, whatever the container is allowed."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except (AttributeError, OSError):  # macOS has no affinity
+        cpus = os.cpu_count() or 1
+    quota = cgroup_cpu_quota(cgroup_root)
+    if quota is not None:
+        cpus = min(cpus, max(1, math.floor(quota)))
+    return max(1, cpus)
+
+
+def cgroup_cpu_quota(root: str = "/sys/fs/cgroup") -> Optional[float]:
+    """The container's CPU limit in CPUs (cgroup v2 cpu.max, or v1 cfs_quota_us), or None."""
+    try:
+        v2 = Path(root, "cpu.max")
+        if v2.is_file():
+            limit, period = v2.read_text().split()[:2]
+            return None if limit == "max" else int(limit) / int(period)
+        for folder in ("cpu", "cpu,cpuacct"):
+            quota_file = Path(root, folder, "cpu.cfs_quota_us")
+            if quota_file.is_file():
+                quota = int(quota_file.read_text())
+                period = int(Path(root, folder, "cpu.cfs_period_us").read_text())
+                return None if quota <= 0 else quota / period
+    except (OSError, ValueError):
+        return None
+    return None
+
+
 def llama_kwargs(options) -> Dict[str, Any]:
     """The arguments for llama_cpp.Llama, from the runtime's options. Raises InvalidRequest for bad values."""
     kwargs: Dict[str, Any] = {
@@ -210,8 +244,14 @@ def llama_kwargs(options) -> Dict[str, Any]:
         "n_batch": options.get("n_batch", 512),
         "verbose": False,
     }
-    if options.get("n_threads"):
-        kwargs["n_threads"] = options["n_threads"]
+    # Threads for generating (n_threads) and for reading the prompt (n_threads_batch), never more
+    # than the CPUs this process may use. llama-cpp-python's n_threads_batch defaults to
+    # os.cpu_count(), the host's count: in a container with a CPU limit (a 10-CPU pod on a
+    # 64-CPU host) that many threads get throttled and every reply took ~35 s instead of 0.06 s.
+    cpus = usable_cpus()
+    threads = min(int(options.get("n_threads") or cpus), cpus)
+    kwargs["n_threads"] = threads
+    kwargs["n_threads_batch"] = threads
     for name in _PASSED_AS_IS:
         if options.get(name) is not None:
             kwargs[name] = options[name]
