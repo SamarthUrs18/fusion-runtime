@@ -119,6 +119,11 @@ class KokoroFamily:
 
 
 GPU_BUILD = "onnxruntime-gpu"
+# One onnxruntime, the GPU build made for CUDA 12 like the cuda extra's libraries: PyPI's
+# onnxruntime-gpu is built for CUDA 13 from 1.27, and an uncapped reinstall falls back to the CPU.
+# frun doctor gives the same command.
+REINSTALL_GPU_BUILD = ('pip uninstall -y onnxruntime && pip install --force-reinstall --no-deps '
+                       '"onnxruntime-gpu>=1.18,<1.27"')
 
 
 def onnx_session(model_path: Path, found: Optional[list] = None):
@@ -169,18 +174,18 @@ def provider_warnings(asked: List[str], got: List[str], builds: List[str],
         warnings.append((
             "both onnxruntime and onnxruntime-gpu are installed; they share one module, so the GPU one "
             "may be overwritten",
-            "pip uninstall -y onnxruntime && pip install --force-reinstall --no-deps onnxruntime-gpu"))
+            REINSTALL_GPU_BUILD))
     wanted_gpu = [p for p in asked if p != "CPUExecutionProvider"]
     if wanted_gpu and not any(p in got for p in wanted_gpu):
         warnings.append((
             f"text-to-speech is running on the CPU: {wanted_gpu[0]} didn't load",
-            "onnxruntime-gpu 1.30+ needs CUDA 13 while fusion's CUDA libraries are CUDA 12; see "
-            "https://fusion-runtime.dev/docs#gpu"))
+            "usually an onnxruntime-gpu built for CUDA 13 (PyPI's from 1.27) next to fusion's CUDA 12 "
+            f"libraries; frun doctor names the cause. Fix: {REINSTALL_GPU_BUILD}"))
     elif GPU_BUILD in builds and not wanted_gpu and not cpu_on_purpose:
         warnings.append((
             "text-to-speech is running on the CPU: onnxruntime-gpu is installed but this onnxruntime "
             "has no CUDA provider",
-            "pip uninstall -y onnxruntime && pip install --force-reinstall --no-deps onnxruntime-gpu"))
+            REINSTALL_GPU_BUILD))
     return warnings
 
 

@@ -209,6 +209,11 @@ def test_onnxruntime_trouble_is_named_with_its_fix():
     assert "has no CUDA provider" in clash[1][0]
     fell_back = provider_warnings(cuda, ["CPUExecutionProvider"], ["onnxruntime-gpu"])
     assert fell_back[0][0] == "text-to-speech is running on the CPU: CUDAExecutionProvider didn't load"
+    # Every fix keeps the CUDA 12 build: an uncapped reinstall gets PyPI's CUDA 13 one and falls back
+    # to the CPU again (pod test, 15 Dec: the start-up warning said exactly that)
+    for _, fix in clash + fell_back:
+        assert '"onnxruntime-gpu>=1.18,<1.27"' in fix
+    assert "1.30" not in fell_back[0][1] and "CUDA 13" in fell_back[0][1]
 
 
 def test_tts_on_the_cpu_by_choice_isnt_a_warning():

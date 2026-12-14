@@ -244,8 +244,15 @@ def check_cuda_libraries() -> List[CheckResult]:
 # than the libraries beside it (PyPI's onnxruntime-gpu is CUDA 13 from 1.27; the cuda extra's
 # libraries are CUDA 12). Found on a 4090 pod: "CUDA libraries load" passed while Kokoro ran on
 # the CPU. So this opens a model on the GPU, as Kokoro does, and reads what onnxruntime used.
-ONNXRUNTIME_GPU_FIX = ('pip uninstall -y onnxruntime && pip install --force-reinstall --no-deps '
-                       '"onnxruntime-gpu>=1.18,<1.27"   (the README: "On an NVIDIA GPU")')
+def _reinstall_gpu_build() -> str:
+    from fusion_runtime.runtimes.onnx.kokoro import (
+        REINSTALL_GPU_BUILD,  # the one command, shared with Kokoro
+    )
+
+    return f'{REINSTALL_GPU_BUILD}   (the README: "On an NVIDIA GPU")'
+
+
+ONNXRUNTIME_GPU_FIX = _reinstall_gpu_build()
 # A one-node ONNX model (y = Identity(x), opset 13), made with onnx 1.17: enough to open a session
 _TINY_MODEL = bytes.fromhex(
     "08081206667573696f6e3a370a100a017812017922084964656e746974791201675a0f0a0178120a0a0808011204"
