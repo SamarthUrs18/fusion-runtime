@@ -260,6 +260,8 @@ async def test_the_server_downloads_a_model_the_agent_asks_for(tmp_path, monkeyp
         write_whisper(hf_local_dir(root, "Systran/faster-whisper-tiny"), 51865)
 
     monkeypatch.setattr("fusion_runtime.catalog.pull_hf", fake_pull)
+    # Before downloading, the server asks the Hub how big the model is: offline here too
+    monkeypatch.setattr("fusion_runtime.catalog.hf_expected_bytes", lambda *a, **k: 75_000_000)
     agent = Agent(prompt="hi", stt=STT("hf:Systran/faster-whisper-tiny"))
     orch = PipelineOrchestrator(agent.config({}))
     await orch._ensure_downloaded("stt", orch.config.stt)
