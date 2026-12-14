@@ -49,6 +49,24 @@ MAX_RESULT_CHARS = 8000  # a result longer than this is cut: it all goes into th
 _NAME = re.compile(r"^[A-Za-z0-9_-]{1,64}$")  # what OpenAI-compatible servers accept
 
 
+def _json_object(text: str) -> Any:
+    """Parse a model's tool arguments, forgiving closing brackets it adds after the object.
+
+    Qwen 2.5 served by vLLM sometimes writes one brace too many: '{"order_id": "1042"}}'. Refused,
+    the model was told its lookup failed and made up an answer to the caller (a call on a pod,
+    15 Dec). The object before the stray brackets is exactly what it meant; anything else after it
+    is still an error.
+    """
+    text = text.strip()
+    try:
+        return json.loads(text)
+    except ValueError:
+        parsed, end = json.JSONDecoder().raw_decode(text)
+        if text[end:].strip(" \t\r\n}]"):
+            raise
+        return parsed
+
+
 class ToolError(ValueError):
     """A tool can't be defined as written."""
 
@@ -114,7 +132,7 @@ class Tool:
 
     def _arguments(self, arguments: str) -> Dict[str, Any]:
         try:
-            parsed = json.loads(arguments) if arguments and arguments.strip() else {}
+            parsed = _json_object(arguments) if arguments and arguments.strip() else {}
         except ValueError:
             raise ToolError(f"the arguments for {self.name} weren't valid JSON: {arguments[:200]!r}") from None
         if not isinstance(parsed, dict):

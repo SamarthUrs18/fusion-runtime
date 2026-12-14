@@ -74,6 +74,16 @@ async def test_arguments_are_checked_and_enums_arrive_as_members():
         assert not result.ok and result.error == "bad_arguments" and message in result.content
 
 
+async def test_a_stray_closing_brace_after_the_arguments_is_forgiven():
+    """Qwen on vLLM wrote '{"order_id": "1042"}}' on a live call: refused, the model made up an answer."""
+    for arguments in ('{"order_id": "A1"}}', '{"order_id": "A1"} }\n', '{"order_id": "A1"}]'):
+        result = await order_status.run(arguments)
+        assert result.ok and json.loads(result.content)["id"] == "A1", arguments
+    for arguments in ('{"order_id": "A1"} trailing words', '{"order_id": "A1"}{"order_id": "B2"}', '{"order_id": "A1"'):
+        result = await order_status.run(arguments)
+        assert not result.ok and result.error == "bad_arguments", arguments
+
+
 async def test_failures_and_timeouts_become_errors_the_model_can_read():
     @tool
     async def broken() -> str:
@@ -328,6 +338,32 @@ async def test_unknown_tools_and_failures_are_reported_to_the_model_not_raised()
     assert "Sorry." in tokens
     tool_message = llm.requests[1].messages[-1]
     assert tool_message.role == "tool" and "no tool named 'refund'" in tool_message.content
+
+
+async def test_a_failed_tool_is_in_the_log():
+    """Its log line passed a plain code where an ErrorInfo goes, broke every log writer, and was
+    lost: on a pod call the only trace of a refused lookup was a tool.call with nothing after it."""
+    from fusion_runtime.telemetry import SessionTrace
+    from fusion_runtime.telemetry.hub import Telemetry
+
+    class Kept:
+        min_level = "debug"
+
+        def __init__(self):
+            self.events = []
+
+        def handle(self, event):
+            self.events.append(event)
+
+    hub, kept = Telemetry(), Kept()
+    hub.add_sink(kept)
+    llm = ScriptedLLM([calls("refund")], [LLMChunk(text="Sorry.", finish_reason="stop")])
+    [t async for t in orchestrator(llm)._llm_stage(one_turn("refund me"), "sys", conversation=Conversation("sys"),
+                                                   tools=order_tools([]), trace=SessionTrace(session_id="s", hub=hub))]
+    done = [e for e in kept.events if e.name == "tool.done"]
+    assert len(done) == 1 and done[0].level == "warning"
+    assert done[0].attrs["ok"] is False and done[0].attrs["problem"] == "unknown_tool"
+    assert hub.sink_failures == 0
 
 
 async def test_rounds_are_capped_and_the_last_one_offers_no_tools():

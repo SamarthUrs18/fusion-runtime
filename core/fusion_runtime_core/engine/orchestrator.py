@@ -1582,7 +1582,9 @@ class VoiceEngine:
             if trace is not None:
                 trace.event("tool.done", turn=turn, level="info" if result.ok else "warning", stage="tool",
                             tool=call.name, duration_ms=round(result.duration_ms, 1), ok=result.ok,
-                            error=result.error, **telemetry.content(result.content, "result"))
+                            # `problem`, not `error`: that field takes an ErrorInfo, and a plain code there
+                            # broke every log writer, so a failed tool never showed in the log (15 Dec)
+                            problem=result.error, **telemetry.content(result.content, "result"))
             return result
 
         running = asyncio.ensure_future(asyncio.gather(*(one(call) for call in calls)))
