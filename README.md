@@ -155,6 +155,11 @@ a timeout (`@tool(timeout_s=...)`, 10 s by default); ordinary functions run on a
 a tool that fails tells the model what went wrong rather than ending the call; and talking over
 the wait cancels it. After `max_tool_rounds` calls in one turn (4) the model has to answer.
 
+Smaller models sometimes say "Let me check" and end the reply without calling the tool, and the
+caller hears silence until they speak. One sentence in the prompt stopped it for Qwen 7B on turns
+from real calls (from 1–3 in 20 to 20 in 20): *"Never say you are checking or looking something up
+without calling the tool in that same reply: call it, then answer with what it returns."*
+
 Tools need an LLM server that can call them — vLLM or SGLang (`frun up` starts them with tool
 calling on), llama-server (`--jinja`) or a hosted API. The in-process
 llama.cpp runtime can't, and `frun up` says so at startup. A runnable version is

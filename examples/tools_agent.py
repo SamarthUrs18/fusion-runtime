@@ -65,7 +65,11 @@ agent = Agent(
         "never guess an order's status. When you need to look something up, call the tool right away. "
         "You can only look up an order by its number: if the caller doesn't know it, say so. "
         "If the caller asks something unrelated, answer briefly and kindly, then ask how you can help "
-        "with their order. Keep every answer to one short sentence."
+        "with their order. Keep every answer to one short sentence. "
+        # Without this, Qwen 7B often said "Let me check" and stopped without calling the tool, and
+        # the line went quiet until the caller spoke: 1-3 calls in 20 on turns from real calls; 20 in 20 with it
+        "Never say you are checking or looking something up without calling the tool in that same reply: "
+        "call it, then answer with what it returns."
     ),
     stt=STT("whisper-small"),
     # frun up starts vLLM for this model (port 8002, 60% of the GPU, Qwen's tool-call format,
