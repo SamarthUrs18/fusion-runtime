@@ -15,18 +15,23 @@
 **A self-hosted voice agent runtime.** Speech-to-text, the LLM and text-to-speech run together on
 one machine and stream into each other, so a reply starts playing while it's still being generated.
 
-**On an RTX 3090 with a 7B model: about 490 ms of processing once a turn ends**, or 991 ms
-stopwatched from your last syllable — the difference is a silence wait you can configure. 127
-tokens/sec, interruptions honoured mid-sentence.
+**On an RTX 4090 with a 7B model on vLLM: about 320 ms of processing once a turn ends**, or
+about 870 ms from your last syllable to the first audio of the reply — the difference is a
+silence wait you can configure. Medians of 31 turns on real calls, tool lookups included.
+Interruptions are honoured mid-sentence.
+
+**Bring your own agent.** Already have one? `pip install fusion-runtime-core` puts the voice layer
+in front of it: voice detection, turn taking, interruptions and echo cancellation, with numpy and
+onnxruntime only (no torch, no models). Your agent keeps its own memory and tools.
+[The voice engine →](#just-the-voice-engine-fusion-runtime-core)
 
 **Answers real phone calls.** Point your own Twilio number at it (Exotel and Plivo too), and the
 agent answers on your GPU. Tested on real Twilio calls: the caller asks about an order, the agent
 looks it up and changes the delivery with tools mid-call, and the caller can cut in.
 [Phone calls →](#phone-calls)
 
-**Sixteen callers on one GPU.** On an RTX 4090 with a 7B model on vLLM, one caller hears a reply
-about 0.6 s after they stop talking, eight about 1.4 s and sixteen about 2.3 s, with every turn
-answered. Whisper takes several callers in one pass, Kokoro speaks several sentences at once, and
+**Sixteen callers on one GPU.** On an RTX 4090 with a 7B model on vLLM, eight callers hear a reply
+about 1.4 s after their question ends and sixteen about 2 s, with every turn answered. Whisper takes several callers in one pass, Kokoro speaks several sentences at once, and
 speech can come from any OpenAI-compatible server instead.
 [Several callers at once →](#several-callers-at-once)
 
@@ -288,35 +293,24 @@ it only once, when it's imported (fusion warns when this happens).
 
 ## Performance
 
-Measured, not estimated. The production profile as it ships — RTX 3090, Qwen 7B q4 + Whisper
-small + Kokoro on the one card — through the browser client, 21 September 2026:
+On an RTX 4090 (December 2026): Qwen2.5-7B-Instruct-AWQ on vLLM, with Whisper small and Kokoro on
+the same card. Three real calls, one in the browser and two on Twilio, order lookups included: 31
+times the caller finished and the agent answered.
 
 | | Median | Range |
 |---|---|---|
-| **Processing** — turn ends, audio comes back | **~490 ms** | 288–657 |
-| **Stopwatch from your last syllable** | **991 ms** | 858–1061 |
-| ↳ of which: silence wait before the turn is judged over | ~500 ms | `turns.wait_ms` |
-| Speech-to-text | 119 ms | 58–329 |
-| LLM first token | 27 ms | 20–70 |
-| First token → first audio (a sentence gets written, then spoken) | 430 ms | 320–509 |
-| Text-to-speech real-time factor | 0.09 | speech is synthesized ~11× faster than real time |
-| LLM tokens/sec | 127 | 106–130 |
+| **The agent's work:** from deciding you've finished to the reply starting | **321 ms** | 165–538 ms |
+| **What you hear:** from your last word to the reply starting | **872 ms** | 681–1081 ms |
+| ↳ of which: the pause fusion waits through to be sure you've stopped | ~500 ms | `turns.wait_ms` |
 
-**Two numbers, because there are two honest answers.** A stopwatch started at your last syllable
-reads 991 ms. About 500 ms of that is the runtime waiting through silence to decide you've
-finished — which elapses while you're still finishing, so people don't experience it as waiting.
-What a caller feels is closer to the 490 ms of processing. Quote whichever you like, but say
-which one: a voice stack claiming a number under 500 ms is almost always measuring from "we
-decided the caller stopped", not "the caller stopped".
+**Two numbers, because there are two honest answers.** The pause is what stops the agent from
+answering every time you take a breath mid-sentence, and a caller does hear it. Shorten it with
+`Turns(wait_ms=...)`, or use a turn detection model (see [Turn detection](https://fusion-runtime.dev/docs#turn-detection)).
+Quote whichever number you like, but say which one: a voice stack claiming a number under 500 ms
+is almost always measuring from "we decided the caller stopped", not "the caller stopped".
 
-**The stages don't sum, and that's not sleight of hand.** Transcription of what you already said
-runs during the silence wait. And "first token → first audio" is mostly the language model
-writing a sentence — text-to-speech can't start on half a clause — so it is not a measure of how
-fast Kokoro is. Kokoro's own speed is the real-time factor: 0.09, or about 126 ms of compute for
-1.4 seconds of speech.
-
-Every figure is the runtime's own per-turn telemetry (`frun talk --verbose`, or the browser
-console), so you can reproduce them rather than trusting ours. Barge-in fired on every attempt.
+Every figure is the runtime's own per-turn telemetry (`frun talk --verbose`, the browser console,
+or `frun bench`), so you can measure the same on your own hardware rather than trusting ours.
 
 ## Several callers at once
 
@@ -382,8 +376,8 @@ first token). Earlier measurements, on an RTX 3090 in September:
 | 12 | ~7500 ms | 1083 ms | 1264 ms |
 | 16 | — | 2064 ms | 1598 ms |
 
-These are the server's own figures (the turn is judged over, then audio comes back), so they read
-lower than the 4090 table above, which includes the pause. Measured 26 September 2026:
+These are the server's own figures, from the turn being judged over to audio coming back, without
+the pause. Measured 26 September 2026:
 Qwen2.5-7B-Instruct-AWQ, `--gpu-memory-utilization 0.6`, `--max-model-len 4096`, Whisper small and
 Kokoro on the same card, both servers with default settings otherwise. The in-process column is
 Qwen 7B q4 GGUF on llama.cpp, 21 September.
@@ -460,10 +454,22 @@ for a queue worker, a test, or a batch job over recorded calls — with no serve
 ### Just the voice engine: `fusion-runtime-core`
 
 Already have an agent or an app, and want it to talk? `pip install fusion-runtime-core` is the
-voice engine alone (voice detection, turn taking, interruptions, echo cancellation), with no torch
-and no models: numpy and onnxruntime only. It lives in this repo under
-[`core/`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/core/README.md), and
-`fusion-runtime` is built on it, so installing `fusion-runtime` gets you both.
+voice engine alone: it hears when the user has finished, speaks your agent's reply as it streams,
+and stops the moment they talk over it. No torch and no models: numpy and onnxruntime only.
+
+```python
+from fusion_runtime_core import BrainLLM, VoiceEngine
+
+async def brain(messages):           # your agent: the conversation in, the reply out
+    async for piece in my_agent.stream(messages[-1].content):
+        yield piece                  # spoken a sentence at a time, as it arrives
+
+engine = VoiceEngine(stt=my_speech_to_text, llm=BrainLLM(brain), tts=my_text_to_speech)
+```
+
+It lives in this repo under [`core/`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/core/README.md),
+with a complete example, and `fusion-runtime` is built on it, so installing `fusion-runtime` gets
+you both.
 
 ## Documentation and contact
 
