@@ -21,8 +21,8 @@ silence wait you can configure. Medians of 31 turns on real calls, tool lookups 
 Interruptions are honoured mid-sentence.
 
 **Bring your own agent.** Already have one? `pip install fusion-runtime-core` puts the voice layer
-in front of it: voice detection, turn taking, interruptions and echo cancellation, with numpy and
-onnxruntime only (no torch, no models). Your agent keeps its own memory and tools.
+in front of it: voice detection, turn taking and interruptions, with numpy and onnxruntime only
+(no torch, no models). Your agent keeps its own memory and tools.
 [The voice engine →](#just-the-voice-engine-fusion-runtime-core)
 
 **Answers real phone calls.** Point your own Twilio number at it (Exotel and Plivo too), and the

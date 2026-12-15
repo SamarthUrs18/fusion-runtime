@@ -11,7 +11,7 @@
 
 `fusion-runtime-core` is the real-time voice engine from
 [fusion-runtime](https://github.com/SamarthUrs18/fusion-runtime), as its own small package: voice
-detection, turn taking, interruptions, echo cancellation and speaking early. No torch and no
+detection, turn taking, interruptions and speaking early, plus an echo canceller. No torch and no
 speech models. It needs only numpy and onnxruntime, so it fits inside a desktop app or an
 existing agent. Importing it turns off onnxruntime's built-in Microsoft usage telemetry; to
 keep that on, set `ORT_DISABLE_TELEMETRY=0` before the import. If your app imports onnxruntime
@@ -32,7 +32,7 @@ phone calls), install `fusion-runtime` instead. It is built on this package and 
 | Voice detection: Silero VAD on onnxruntime. The model ships in the package, so nothing is downloaded. One loaded model serves any number of audio streams. | `fusion_runtime_core.vad.silero_onnx` |
 | Turn taking: a real end of turn vs. a pause to think | `fusion_runtime_core.turns`, `fusion_runtime_core.vad.turn` |
 | Interruptions (barge-in) | `fusion_runtime_core.engine.barge_in` |
-| Echo cancellation and resampling, numpy only | `fusion_runtime_core.audio.echo_canceller` |
+| Echo cancellation and resampling, numpy only. You connect it to your own audio: each block of microphone audio goes in with the speaker audio played alongside it. The engine doesn't do this on its own yet; fusion-runtime's `frun talk` does it for you. | `fusion_runtime_core.audio.echo_canceller` |
 | Speaking early: splitting a streamed reply into speakable pieces | `fusion_runtime_core.engine.text`, `.engine.streaming` |
 | Dead-audio and format checks | `fusion_runtime_core.engine.audio_watch`, `.engine.audio_format` |
 | The conversation loop itself, given its speech models and a brain | `fusion_runtime_core.VoiceEngine` |
