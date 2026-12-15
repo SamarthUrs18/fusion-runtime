@@ -42,12 +42,22 @@ phone calls), install `fusion-runtime` instead. It is built on this package and 
 
 ## A conversation with your own agent
 
+Your LLM writes the replies; the engine speaks them. Here it's a model behind an OpenAI-compatible
+API (Ollama on this machine; vLLM, llama.cpp's llama-server and hosted APIs work the same way):
+
 ```python
+from openai import AsyncOpenAI
 from fusion_runtime_core import BargeInState, BrainLLM, VoiceEngine
 
+llm = AsyncOpenAI(base_url="http://localhost:11434/v1", api_key="unused")
+
 async def brain(messages):            # the system prompt, then the conversation so far
-    async for piece in my_agent.stream(messages[-1].content):
-        yield piece                   # spoken a sentence at a time, as it arrives
+    reply = await llm.chat.completions.create(
+        model="llama3.1:8b", stream=True,
+        messages=[{"role": m.role, "content": m.content} for m in messages])
+    async for chunk in reply:
+        if chunk.choices and chunk.choices[0].delta.content:
+            yield chunk.choices[0].delta.content   # spoken a sentence at a time, as it arrives
 
 engine = VoiceEngine(stt=my_speech_to_text, llm=BrainLLM(brain), tts=my_text_to_speech)
 await engine.initialize()
@@ -68,8 +78,17 @@ async for audio in engine.run_pipeline(microphone_chunks(), system_prompt="...",
 default; other rates are resampled). The engine decides when the user has finished, sends what
 they said to your brain, speaks the reply as it streams, and when the user talks over it, stops
 the reply and closes your brain's generator. An `async` brain stops even in the middle of a wait
-(thinking, or running a tool). Your agent keeps its own memory and tools. One engine serves
-several conversations at once; each `run_pipeline` call is one.
+(thinking, or running a tool). One engine serves several conversations at once; each `run_pipeline`
+call is one.
+
+**Already have an agent?** Call it in the brain instead of the model: whatever it yields is
+spoken, and it keeps its own memory and tools.
+
+```python
+async def brain(messages):
+    async for piece in my_agent.stream(messages[-1].content):   # LangChain, your own code, ...
+        yield piece
+```
 
 **Playback.** A reply usually takes longer to say than to make, so it is still playing after the
 engine has handed over all its audio. For talking over that part to stop it, the engine has to

@@ -458,14 +458,24 @@ voice engine alone: it hears when the user has finished, speaks your agent's rep
 and stops the moment they talk over it. No torch and no models: numpy and onnxruntime only.
 
 ```python
+from openai import AsyncOpenAI
 from fusion_runtime_core import BrainLLM, VoiceEngine
 
-async def brain(messages):           # your agent: the conversation in, the reply out
-    async for piece in my_agent.stream(messages[-1].content):
-        yield piece                  # spoken a sentence at a time, as it arrives
+llm = AsyncOpenAI(base_url="http://localhost:11434/v1", api_key="unused")   # any OpenAI-compatible API
+
+async def brain(messages):           # the conversation in, your LLM's reply out
+    reply = await llm.chat.completions.create(
+        model="llama3.1:8b", stream=True,
+        messages=[{"role": m.role, "content": m.content} for m in messages])
+    async for chunk in reply:
+        if chunk.choices and chunk.choices[0].delta.content:
+            yield chunk.choices[0].delta.content   # spoken a sentence at a time, as it arrives
 
 engine = VoiceEngine(stt=my_speech_to_text, llm=BrainLLM(brain), tts=my_text_to_speech)
 ```
+
+The brain can just as well call an agent of your own (LangChain, your own code): whatever it
+yields is spoken.
 
 It lives in this repo under [`core/`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/core/README.md),
 with a complete example, and `fusion-runtime` is built on it, so installing `fusion-runtime` gets
