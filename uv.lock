@@ -637,8 +637,9 @@ requires-dist = [
     { name = "onnxruntime", specifier = ">=1.18.0" },
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
+    { name = "sounddevice", marker = "extra == 'audio'", specifier = ">=0.4.6" },
 ]
-provides-extras = ["speech", "dev"]
+provides-extras = ["speech", "audio", "dev"]
 
 [[package]]
 name = "h11"

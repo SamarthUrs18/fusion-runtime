@@ -6,6 +6,8 @@ simulated room feeds the speaker output back into the microphone the way a
 laptop does — so the whole device path (playback buffer, reference capture,
 resampling, echo cancellation, the send gate) runs exactly as it would live.
 """
+import wave
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Optional
 
@@ -26,6 +28,13 @@ def pcm16(samples: np.ndarray) -> bytes:
 
 def tone(seconds: float, freq: float = 440.0, rate: int = DEVICE_RATE) -> np.ndarray:
     return 0.3 * np.sin(2 * np.pi * freq * np.arange(int(seconds * rate)) / rate)
+
+
+def recording(name: str) -> np.ndarray:
+    """A real voice. The synthetic ones from speech() are alike enough to pass for each other's echo."""
+    with wave.open(str(Path(__file__).parent / "fixtures" / name)) as w:
+        samples = np.frombuffer(w.readframes(w.getnframes()), dtype=np.int16) / 32768.0
+        return StreamingResampler(w.getframerate(), DEVICE_RATE).process(samples)
 
 
 class SimulatedRoom:
@@ -152,6 +161,46 @@ class TestEndToEnd:
         early = chunks[int(0.1 / CHUNK_S):int(0.4 / CHUNK_S)]
         assert not any(c.safe_to_send for c in early), "would have sent echo before cancellation converged"
         assert chunks[-1].safe_to_send
+
+    @pytest.mark.parametrize("noise_db", [-65.0, -45.0])  # a quiet room, a noisy one
+    def test_on_headphones_the_mic_opens_so_you_can_talk_over_the_bot(self, noise_db):
+        # With no echo the canceller never converges; until 0.1.7 that kept the mic closed for every reply
+        audio = DuplexAudio()
+        run_callbacks(audio, blocks=50, noise_db=noise_db)
+        audio.play(pcm16(np.tile(recording("order_1042.wav"), 5)), DEVICE_RATE)
+        user = np.concatenate([np.zeros(3 * DEVICE_RATE), np.tile(recording("hello.wav"), 3)])
+        run_callbacks(audio, blocks=900, user=user, noise_db=noise_db, start=100.5)
+        chunks = read_all(audio)
+        assert audio.bot_audible
+        assert not audio.echo_stats.converged and audio.echo_stats.no_echo
+        assert all(c.safe_to_send for c in chunks[int(3.0 / CHUNK_S):]), "the user was held back"
+
+    @pytest.mark.parametrize("delay_s", [0.03, 0.2, 0.35])  # laptop speakers, Bluetooth ones
+    @pytest.mark.parametrize("gain", [1.0, 0.1, 0.03])
+    def test_echo_is_never_taken_for_headphones(self, delay_s, gain):
+        audio = DuplexAudio()
+        run_callbacks(audio, blocks=50)
+        audio.play(pcm16(StreamingResampler(16000, DEVICE_RATE).process(speech(40, 6.0))), DEVICE_RATE)
+        room = SimulatedRoom(delay_s=delay_s, gain=gain)
+        for block in range(0, 600, 20):
+            run_callbacks(audio, blocks=20, room=room, start=100.5 + block * 0.01)
+            audio.process_pending()
+            assert not audio.echo_stats.no_echo
+
+    def test_unplugging_headphones_closes_the_mic_again_until_the_echo_is_removed(self):
+        audio = DuplexAudio()
+        audio.play(pcm16(np.tile(recording("order_1042.wav"), 8)), DEVICE_RATE)
+        run_callbacks(audio, blocks=400)
+        audio.process_pending()
+        assert audio.echo_stats.no_echo
+        room, let_through = SimulatedRoom(delay_s=0.03), 0.0
+        for block in range(0, 1200, 5):
+            run_callbacks(audio, blocks=5, room=room, start=104.0 + block * 0.01)
+            audio.process_pending()
+            if audio.echo_stats.no_echo and not audio.echo_stats.converged:
+                let_through += 0.05
+        assert let_through < 2.0
+        assert audio.echo_stats.converged and not audio.echo_stats.no_echo
 
     def test_user_voice_passes_through_while_the_bot_is_silent(self):
         audio = DuplexAudio()

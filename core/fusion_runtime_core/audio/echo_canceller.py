@@ -5,8 +5,8 @@ Why this exists: on laptop speakers the bot's own voice reaches the
 microphone about as loud as the user does, so no volume threshold can tell
 them apart, and Whisper transcribes the bot's echo as if it were a new user
 turn. The fix has to run where both audio streams are known exactly — on the
-device, before anything is sent. `fusion_runtime/audio/duplex_audio.py` (in the full
-`fusion-runtime` package) is one engine that feeds this.
+device, before anything is sent. `audio/duplex_audio.py` feeds it this machine's
+microphone and speakers; an app with its own audio engine can feed it directly.
 
 Written from scratch for fusion-runtime; no code is taken from other voice
 frameworks or DSP libraries. The building blocks are standard textbook signal
@@ -153,6 +153,7 @@ class DelayEstimator:
         self._min_ref_power = _db_to_power(min_reference_db)
         self._min_peak_ratio = min_peak_ratio
         self._accepted: deque = deque(maxlen=keep)
+        self._agreeing = 0  # estimates in a row that found the same delay
 
     @property
     def delay_samples(self) -> Optional[int]:
@@ -160,6 +161,12 @@ class DelayEstimator:
         if len(self._accepted) < 3:
             return None
         return int(np.median(self._accepted))
+
+    @property
+    def steady(self) -> bool:
+        """The last few estimates found the same delay: the bot's voice is in the microphone. By chance
+        (no echo, someone else talking) two may agree, three in a row didn't in any recording tried."""
+        return self._agreeing >= 3
 
     def push(self, mic: np.ndarray, reference: np.ndarray):
         mic = np.asarray(mic, dtype=np.float64).ravel()
@@ -196,7 +203,10 @@ class DelayEstimator:
         lag = int(np.argmax(correlation))
         peak = correlation[lag]
         if peak <= 0 or peak / (np.mean(np.abs(correlation)) + _EPS) < self._min_peak_ratio:
+            self._agreeing = 0
             return  # no clear single path (e.g. the user drowning out the bot)
+        near = self._accepted and abs(lag - self._accepted[-1]) <= 0.002 * self.sample_rate
+        self._agreeing = self._agreeing + 1 if near and self._agreeing else 1
         self._accepted.append(lag)
 
 
@@ -211,6 +221,56 @@ class EchoStats:
     far_end_active: bool  # bot audio is expected in the current microphone frame
     double_talk: bool  # the microphone doesn't look like pure echo right now
     converged: bool  # has held good cancellation for a while, at least once
+    no_echo: bool = False  # the bot's voice isn't reaching the microphone (headphones)
+
+
+class _EchoPresence:
+    """Notices when there is no echo to remove: the bot talks, and the microphone stays as quiet as
+    when it doesn't.
+
+    On headphones the canceller can never show that it removes echo, so without this a client that
+    waits for `converged` would keep the microphone closed for every reply.
+
+    Decided over a second of the bot talking, longer than any delay the canceller handles, so a
+    speaker whose echo arrives late isn't mistaken for headphones. Taken back when the bot's voice
+    turns up in the microphone after all (headphones unplugged), which takes about a second.
+    """
+
+    QUIET_DB = -55.0  # quieter than this is no echo, whatever the room's own noise
+    MARGIN_DB = 6.0  # above the room's noise: speech peaks well over this, even when its average doesn't
+    NEEDED_S = 1.0
+    SETTLE_S = 0.2  # a microphone that just opened
+    AFTER_BOT_S = 0.5  # its echo can still be arriving
+
+    def __init__(self, hops_per_s: float, unit_power: float):
+        self.no_echo = False
+        self._needed, self._settle = int(self.NEEDED_S * hops_per_s), int(self.SETTLE_S * hops_per_s)
+        self._after_bot = int(self.AFTER_BOT_S * hops_per_s)
+        self._quiet = _db_to_power(self.QUIET_DB) * unit_power
+        self._dead = _db_to_power(-80.0) * unit_power  # a microphone that isn't running yet, not a quiet room
+        self._margin = _db_to_power(self.MARGIN_DB)
+        self._rise = _db_to_power(3.0 / hops_per_s)  # 3 dB a second, for a room that gets noisier
+        self._room: Optional[float] = None  # the quietest the microphone has lately been with the bot silent
+        self._since_bot = self._after_bot
+        self._hops = self._quiet_hops = 0
+
+    def update(self, level: float, bot_active: bool, bot_loud: bool, echo_found: bool) -> None:
+        self._hops += 1
+        if not bot_active:
+            self._since_bot += 1
+            if self._since_bot > self._after_bot and self._hops > self._settle and level > self._dead:
+                self._room = level if self._room is None else min(level, self._room * self._rise)
+            return
+        self._since_bot = 0
+        limit = max(self._quiet, self._margin * (self._room or 0.0))
+        if level > limit:
+            self._quiet_hops = 0
+            if echo_found:
+                self.no_echo = False
+        elif bot_loud:
+            self._quiet_hops += 1
+            if self._quiet_hops >= self._needed:
+                self.no_echo = True
 
 
 class EchoCanceller:
@@ -312,6 +372,8 @@ class EchoCanceller:
         self._converged = False
         self._far_end_active = False
         self._double_talk = False
+        # A frame of white noise with unit power has this much energy in the speech bins
+        self._presence = _EchoPresence(sample_rate / self.hop, float(self._speech_bins.sum()) * frame_size / 2.0)
 
     # ------------------------------------------------------------------ API
 
@@ -324,6 +386,7 @@ class EchoCanceller:
             far_end_active=self._far_end_active,
             double_talk=self._double_talk,
             converged=self._converged,
+            no_echo=self._presence.no_echo,
         )
 
     def process(self, mic: np.ndarray, reference: np.ndarray) -> np.ndarray:
@@ -485,6 +548,9 @@ class EchoCanceller:
                 self._converged = True
         self._far_end_active = far_end_active
         self._double_talk = far_end_active and not echo_like
+        bot_loud = float(ref_energy.sum()) > 100.0 * self._far_end_floor  # speech, not its quiet edges
+        self._presence.update(float(self._s_mic[self._speech_bins].sum()), far_end_active, bot_loud,
+                              self._delay_estimator.steady)
 
         frame = np.fft.irfft(out_spec, n=self.frame_size) * self._window
         out = self._overlap + frame[:hop]
