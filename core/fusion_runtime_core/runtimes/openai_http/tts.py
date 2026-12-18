@@ -26,7 +26,7 @@ from typing import AsyncIterator, List, Optional
 
 import httpx
 
-from fusion_runtime.contract import (
+from fusion_runtime_core.contract import (
     AudioChunk,
     Cancelled,
     Capabilities,
@@ -36,8 +36,8 @@ from fusion_runtime.contract import (
     TTSRequest,
     TTSRuntime,
 )
-from fusion_runtime.runtimes.openai_http.llm import _connection_error, _status_error
-from fusion_runtime.runtimes.openai_http.stt import _connect
+from fusion_runtime_core.runtimes.openai_http.llm import _connection_error, _status_error
+from fusion_runtime_core.runtimes.openai_http.stt import _connect
 
 OPTIONS = ("model_name", "api_key_env", "timeout_s", "verify", "max_concurrency", "extra_body",
            "response_format", "sample_rate", "voice", "speed")

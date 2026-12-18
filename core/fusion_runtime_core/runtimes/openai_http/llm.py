@@ -34,7 +34,7 @@ from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
 
 import httpx
 
-from fusion_runtime.contract import (
+from fusion_runtime_core.contract import (
     AdapterError,
     AuthFailed,
     Cancelled,
@@ -54,6 +54,8 @@ from fusion_runtime.contract import (
 # Settings this runtime reads, besides the LLM config's own fields
 OPTIONS = ("model_name", "api_key_env", "timeout_s", "verify", "max_concurrency", "extra_body",
            "warmup", "warmup_timeout_s")
+# Sampling for the warm-up request: fusion-runtime's LLMConfig defaults (a test keeps them in step)
+WARMUP_TEMPERATURE, WARMUP_TOP_P = 0.7, 0.9
 WARMUP_TIMEOUT_S = 300.0
 
 
@@ -126,7 +128,7 @@ class OpenAIHTTPLLM(LLMRuntime):
         return self._health
 
     async def load(self) -> None:
-        from fusion_runtime.telemetry import telemetry
+        from fusion_runtime_core.telemetry import telemetry
 
         if not self.model_name:
             raise InvalidRequest(f"set the model name to use on {self.spec.model} (model_name)")
@@ -156,16 +158,14 @@ class OpenAIHTTPLLM(LLMRuntime):
         """
         import time
 
-        from fusion_runtime.config import LLMConfig
-        from fusion_runtime.telemetry import telemetry
+        from fusion_runtime_core.telemetry import telemetry
 
         # Sampled the way calls are, not greedily: SGLang builds its sampling kernel on the first
         # sampled request, minutes on a fresh machine, and a temperature-0 warm-up skipped it, so the
         # first caller's request timed out instead (pod test, 13 Oct)
-        defaults = LLMConfig.model_fields
         body = {**(self.spec.options.get("extra_body") or {}), "model": self.model_name,
                 "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1,
-                "temperature": defaults["temperature"].default, "top_p": defaults["top_p"].default}
+                "temperature": WARMUP_TEMPERATURE, "top_p": WARMUP_TOP_P}
         started = time.perf_counter()
         try:
             response = await self.client.post("/chat/completions", json=body, timeout=timeout_s)

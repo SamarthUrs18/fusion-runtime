@@ -17,7 +17,7 @@ not get slower. A batch of one takes the usual path.
 import asyncio
 from typing import List, Optional, Sequence
 
-from fusion_runtime.contract import (
+from fusion_runtime_core.contract import (
     AdapterError,
     Cancelled,
     Capabilities,
@@ -258,7 +258,7 @@ class CTranslate2STT(STTRuntime):
 
     def _finish(self, request: STTRequest, text: str, language, probability, dropped) -> Transcript:
         if dropped:
-            from fusion_runtime.telemetry import telemetry
+            from fusion_runtime_core.telemetry import telemetry
 
             telemetry.emit(
                 "stt.invented_speech_dropped", level="debug", stage="stt", session_id=request.session_id,

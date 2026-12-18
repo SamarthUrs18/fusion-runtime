@@ -53,7 +53,7 @@ class KokoroFamily:
         import numpy as np
         from kokoro_onnx import Kokoro
 
-        from fusion_runtime.contract import ModelNotFound
+        from fusion_runtime_core.contract import ModelNotFound
 
         if not self.model_path.is_file():
             raise ModelNotFound(f"Kokoro model not found at {self.model_path}. Run: frun models pull")
@@ -153,7 +153,7 @@ def onnx_session(model_path: Path, found: Optional[list] = None):
     if found is not None:
         found.extend(warnings)
     for warning in warnings:
-        from fusion_runtime.telemetry import telemetry
+        from fusion_runtime_core.telemetry import telemetry
 
         telemetry.emit("tts.on_cpu" if "CPU" in warning[0] else "tts.onnxruntime", level="warning",
                        stage="tts", hint=warning[0], fix=warning[1])

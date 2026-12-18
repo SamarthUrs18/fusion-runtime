@@ -144,7 +144,7 @@ Two packages leave this repo, always at one version: `fusion-runtime-core` (from
 `fusion-runtime`. The full package pins the core exactly, so:
 
 1. Bump `version` in both `pyproject.toml` and `core/pyproject.toml`, and the
-   `fusion-runtime-core==` pin. `tests/test_versions.py` fails until all three agree.
+   `fusion-runtime-core[speech]==` pin. `tests/test_versions.py` fails until all three agree.
 2. `make release-build` builds both into `dist/` and checks them.
 3. `make release-upload` uploads the **core first**, then `fusion-runtime`. In the other order,
    `pip install fusion-runtime` fails for anyone who installs in between.

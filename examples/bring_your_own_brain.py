@@ -16,11 +16,11 @@ machine (http://localhost:11434/v1, model llama3.1:8b), so nothing leaves it; vL
 llama-server work the same way. Point it elsewhere with LLM_URL, LLM_MODEL and LLM_API_KEY. With
 no LLM reachable it falls back to echoing what was said, so the voice part still runs.
 
-Speech: with fusion-runtime installed and its development models downloaded (`frun models
-pull`), this uses Whisper and Kokoro. With only fusion-runtime-core it uses the built-in fakes
-(the "transcript" is a sample count and the "voice" a tone), which is enough to see the engine
-work. Your own speech-to-text and text-to-speech go in the same two slots: implement
-`fusion_runtime_core.contract.STTRuntime` and `TTSRuntime`.
+Speech: with `pip install "fusion-runtime-core[speech]"` this uses Whisper and Kokoro, downloading
+them the first time (about 400 MB, from Hugging Face). Without it, it uses the built-in fakes (the
+"transcript" is a sample count and the "voice" a tone), which is enough to see the engine work.
+Your own speech-to-text and text-to-speech go in the same two slots: FunctionSTT and FunctionTTS
+turn any function into one.
 """
 import asyncio
 import os
@@ -90,23 +90,31 @@ async def pick_brain():
 
 # ---- speech ---------------------------------------------------------------------------------
 
-def speech_models():
-    """Whisper and Kokoro from fusion-runtime when they're there, otherwise the core's fakes."""
+async def speech_models():
+    """Whisper and Kokoro from the core's [speech] extra, downloaded the first time; otherwise fakes."""
     try:
-        from fusion_runtime.config import DEVELOPMENT_CONFIG
-        from fusion_runtime.registry import create_runtime
-        from fusion_runtime.resolver import resolve_stage_config
+        import faster_whisper  # noqa: F401  (installed by [speech])
+        import kokoro_onnx  # noqa: F401
 
-        stt = create_runtime(resolve_stage_config("stt", DEVELOPMENT_CONFIG.stt).spec)
-        tts = create_runtime(resolve_stage_config("tts", DEVELOPMENT_CONFIG.tts).spec)
-        return stt, tts, "Whisper + Kokoro (fusion-runtime)"
-    except Exception as e:  # not installed, or models not downloaded
+        from fusion_runtime_core import Models
+
+        models = Models()
+        for model_id in ("whisper-tiny.en", "kokoro-v1.0"):
+            if not models.get(model_id).installed:
+                print(f"downloading {model_id} ({models.get(model_id).size_mb} MB)...")
+                await models.download(model_id, on_progress=lambda done, total: print(
+                    f"  {done / total:.0%}", end="\r", flush=True))
+                print()
+        stt = models.stt("whisper-tiny.en", language="en")
+        tts = models.tts("kokoro-v1.0", voice="af_heart")
+        return stt, tts, "Whisper + Kokoro"
+    except Exception as e:  # [speech] not installed, or the download failed
         from fusion_runtime_core.testing.fakes import FakeSTTRuntime, FakeTTSRuntime, fake_spec
 
         if isinstance(e, ImportError):
-            reason = "fusion-runtime isn't installed; pip install fusion-runtime for real speech"
+            reason = 'pip install "fusion-runtime-core[speech]" for real speech'
         else:
-            reason = f"Whisper or Kokoro isn't ready: {e}. Run: frun models pull"
+            reason = f"Whisper or Kokoro isn't ready: {e}"
         return FakeSTTRuntime(fake_spec("stt")), FakeTTSRuntime(fake_spec("tts")), f"stand-ins, not real speech ({reason})"
 
 
@@ -153,7 +161,7 @@ def show(event):
 
 async def main():
     recording = Path(sys.argv[1]) if len(sys.argv) > 1 else RECORDING
-    stt, tts, which = speech_models()
+    stt, tts, which = await speech_models()
     chosen, brain_is = await pick_brain()
     engine = VoiceEngine(
         EngineSettings(turn_detection=TurnSettings(min_silence_ms=500), output_sample_rate=OUTPUT_RATE),

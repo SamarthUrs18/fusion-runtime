@@ -1,1 +1,4 @@
-"""CTranslate2 runtime: Whisper-family speech recognition."""
+"""Moved to `fusion_runtime_core.runtimes.ctranslate2` (fusion-runtime-core[speech]); this path keeps working."""
+from fusion_runtime._core import alias
+
+alias(__name__, submodules=('stt',))

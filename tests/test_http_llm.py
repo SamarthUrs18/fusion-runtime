@@ -349,3 +349,13 @@ def test_served_models_warm_by_default_and_urls_do_not():
     assert off.spec.options["warmup"] is False
     moved = Agent(llm=LLM("vllm:hf:org/model")).config({"FUSION_LLM_URL": "http://gpu:8002/v1"}).llm
     assert moved.options.get("warmup") is True  # still a model server, just elsewhere
+
+
+def test_the_warm_up_samples_like_a_call_does():
+    """The core's warm-up can't import fusion-runtime's config, so its sampling is a copy: keep it equal."""
+    from fusion_runtime.config import LLMConfig
+
+    from fusion_runtime_core.runtimes.openai_http.llm import WARMUP_TEMPERATURE, WARMUP_TOP_P
+
+    assert (LLMConfig.model_fields["temperature"].default,
+                                                  LLMConfig.model_fields["top_p"].default) == (WARMUP_TEMPERATURE, WARMUP_TOP_P)

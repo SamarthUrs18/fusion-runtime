@@ -73,6 +73,12 @@ jobs:
         with:
           python-version: ${{ matrix.python-version }}
           cache: pip
+      # Without extras first: [dev] brings the [speech] extra in for its tests, and that must not
+      # hide a base install that stopped importing.
+      - name: Base install imports on its own
+        run: |
+          pip install -e ./core
+          cd core/tests && python -c "import test_imports as t; t.test_core_imports_without_heavy_dependencies()"
       - name: Install
         run: pip install -e "./core[dev]"
       - name: Run tests

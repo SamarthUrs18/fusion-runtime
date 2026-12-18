@@ -12,7 +12,7 @@ import importlib
 from pathlib import Path
 from typing import AsyncIterator
 
-from fusion_runtime.contract import (
+from fusion_runtime_core.contract import (
     AudioChunk,
     Cancelled,
     Capabilities,
@@ -33,7 +33,7 @@ DEFAULT_GPU_CONCURRENCY = 4
 FAMILY_OPTIONS = {"kokoro": ()}
 
 FAMILIES = {
-    "kokoro": "fusion_runtime.runtimes.onnx.kokoro:KokoroFamily",
+    "kokoro": "fusion_runtime_core.runtimes.onnx.kokoro:KokoroFamily",
 }
 
 

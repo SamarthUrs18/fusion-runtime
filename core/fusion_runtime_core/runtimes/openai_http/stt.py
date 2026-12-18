@@ -25,7 +25,7 @@ from typing import List, Optional, Sequence
 
 import httpx
 
-from fusion_runtime.contract import (
+from fusion_runtime_core.contract import (
     AdapterError,
     AuthFailed,
     Cancelled,
@@ -38,7 +38,7 @@ from fusion_runtime.contract import (
     STTRuntime,
     Transcript,
 )
-from fusion_runtime.runtimes.openai_http.llm import (
+from fusion_runtime_core.runtimes.openai_http.llm import (
     _client,
     _connection_error,
     _status_error,
@@ -119,7 +119,7 @@ class OpenAIHTTPSTT(STTRuntime):
 
 async def _connect(runtime, stage: str) -> None:
     """Check the model name, the key and (unless verify=False) the endpoint, then open the client."""
-    from fusion_runtime.telemetry import telemetry
+    from fusion_runtime_core.telemetry import telemetry
 
     url = runtime.spec.model
     if not runtime.model_name:

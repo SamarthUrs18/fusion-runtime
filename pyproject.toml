@@ -15,8 +15,9 @@ license-files = ["LICENSE", "NOTICE"]
 requires-python = ">=3.11,<3.14"
 dependencies = [
     # The real-time voice engine (turn taking, interruptions, echo cancellation, voice
-    # detection). Same repo (core/), released together, always the same version.
-    "fusion-runtime-core==0.1.6",
+    # detection), with its speech runtimes, model catalog and downloads ([speech]: faster-whisper,
+    # kokoro-onnx, huggingface-hub). Same repo (core/), released together, always the same version.
+    "fusion-runtime-core[speech]==0.1.6",
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.29.0",
     "pydantic>=2.7.0",
@@ -29,13 +30,8 @@ dependencies = [
     "httpx>=0.27.0",
     # .env files (already required by pydantic-settings; named here because we use it directly)
     "python-dotenv>=1.0",
-    "faster-whisper>=1.1.0",
     "llama-cpp-python>=0.2.80",
     "onnxruntime>=1.18.0",
-    # TTS wrapper. KokoroTTS reaches into its internals (tokenizer, session,
-    # voices), so stay on the minor version it was tested with.
-    "kokoro-onnx>=0.6.1,<0.7",
-    "huggingface-hub>=0.23.0",
     # CLI (`frun`)
     "typer>=0.12",
     # Telemetry: /metrics endpoint and process resource metrics
@@ -82,6 +78,8 @@ dev = [
     "ruff>=0.4.0",
     "mypy>=1.10.0",
     "pre-commit>=3.6.0",
+    # Agent(brain=graph) is tested with a real LangGraph graph (MIT; tests only, never installed for users)
+    "langgraph>=1.0,<2",
 ]
 talk = [
     # live mic/speaker client (examples/websocket_client.py, later `frun talk`)
@@ -107,7 +105,7 @@ where = ["."]
 include = ["fusion_runtime*"]
 
 [tool.setuptools.package-data]
-fusion_runtime = ["catalog/*.toml", "web/*.html", "web/*.js", "cli/bench_audio/*.wav"]
+fusion_runtime = ["web/*.html", "web/*.js", "cli/bench_audio/*.wav"]
 
 # Develop against the core in this repo, not a published one.
 [tool.uv.sources]

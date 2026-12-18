@@ -20,7 +20,19 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
-dev = ["pytest>=8.0", "pytest-asyncio>=0.23"]
+# Speech models on this machine, the model catalog and downloads: Whisper-family speech-to-text
+# (CTranslate2), Kokoro text-to-speech (ONNX), and OpenAI-compatible speech and chat endpoints.
+# `fusion_runtime_core.models` lists, downloads and opens them.
+speech = [
+    "faster-whisper>=1.1.0",
+    # Text-to-speech wrapper. The Kokoro runtime reaches into its internals (tokenizer, session,
+    # voices), so stay on the minor version it was tested with.
+    "kokoro-onnx>=0.6.1,<0.7",
+    "huggingface-hub>=0.23.0",
+    "httpx>=0.27.0",
+]
+# langgraph: the LangGraph brain adapter is tested against the real library (MIT; tests only)
+dev = ["pytest>=8.0", "pytest-asyncio>=0.23", "langgraph>=1.0,<2", "fusion-runtime-core[speech]"]
 
 [project.urls]
 Homepage = "https://fusion-runtime.dev"
@@ -33,7 +45,7 @@ where = ["."]
 include = ["fusion_runtime_core*"]
 
 [tool.setuptools.package-data]
-fusion_runtime_core = ["vad/*.onnx"]
+fusion_runtime_core = ["vad/*.onnx", "catalog/*.toml"]
 
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
