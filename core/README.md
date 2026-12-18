@@ -22,6 +22,13 @@ it's imported (you'll get a warning when this happens).
 pip install fusion-runtime-core
 ```
 
+With speech models on the machine (Whisper-family speech-to-text, Kokoro text-to-speech), and a
+model list and downloads your app can show:
+
+```bash
+pip install "fusion-runtime-core[speech]"
+```
+
 If you want a complete self-hosted voice agent (Whisper, an LLM, Kokoro, a WebSocket server and
 phone calls), install `fusion-runtime` instead. It is built on this package and installs it for you.
 
@@ -36,7 +43,8 @@ phone calls), install `fusion-runtime` instead. It is built on this package and 
 | Speaking early: splitting a streamed reply into speakable pieces | `fusion_runtime_core.engine.text`, `.engine.streaming` |
 | Dead-audio and format checks | `fusion_runtime_core.engine.audio_watch`, `.engine.audio_format` |
 | The conversation loop itself, given its speech models and a brain | `fusion_runtime_core.VoiceEngine` |
-| Bring your own brain: any agent function as the LLM | `fusion_runtime_core.BrainLLM` |
+| Bring your own brain: any agent function, or a LangGraph graph, as the LLM | `fusion_runtime_core.BrainLLM`, `.LangGraphBrain` |
+| Speech models: list, download with progress, cancel, delete, open (`[speech]`) | `fusion_runtime_core.Models` |
 | Plug-in contracts for speech-to-text, text-to-speech, LLM and turn detector | `fusion_runtime_core.contract` |
 | Telemetry: structured events and per-turn timelines | `fusion_runtime_core.telemetry` |
 
@@ -90,6 +98,24 @@ async def brain(messages):
         yield piece
 ```
 
+A compiled LangGraph graph needs no function: `BrainLLM(graph)`. Only the words of its reply are
+spoken (not tool calls or results), a graph with a checkpointer gets one thread per conversation,
+and when the user talks over a reply, cuts in mid-run or carries on after a pause, the turn is
+rebuilt from the checkpoint before it with what was really said and heard.
+`BrainLLM(LangGraphBrain(graph, nodes=["agent"]))` speaks only the nodes named.
+
+**What the user heard.** `messages` holds only what they heard of earlier replies. A reply they
+talked over has `cut_off=True`, so an agent with its own history can tell; a model is never sent
+the flag.
+
+**Numbers read out in pieces.** When the words so far end in a number, the engine waits 1 s
+instead of the usual pause, since people read phone and order numbers out a few digits at a time.
+`VoiceEngine(..., wait_rules=[NumbersReadOut(acknowledge="Mm-hm.")])` also says "Mm-hm." after each
+piece while the turn stays open (`acknowledge="repeat"` reads it back), and the brain gets the whole
+number in one message. The acknowledgement comes as a `{"type": "response", "acknowledgement": true}`
+event. Write your own rule by subclassing `WaitRule` (see `fusion_runtime_core.contract.turn`);
+`wait_rules=[]` turns the defaults off.
+
 **Playback.** A reply usually takes longer to say than to make, so it is still playing after the
 engine has handed over all its audio. For talking over that part to stop it, the engine has to
 know it's still playing: report it with `barge_in.set_playing(True / False)`. On an
@@ -116,8 +142,57 @@ call in it doesn't stall the engine: other conversations, and listening in this 
 But a thread can't be stopped from outside: when the user cuts in, the call (or the piece being
 made) runs to its end before the brain is closed. For a brain that stops mid-wait, use `async def`.
 
-Speech-to-text and text-to-speech plug in through `fusion_runtime_core.contract.STTRuntime` and
-`TTSRuntime`. fusion-runtime's Whisper and Kokoro are such runtimes, and
+**Your own speech.** Any function becomes speech-to-text or text-to-speech: Apple speech, a cloud
+API, a model you load yourself.
+
+```python
+from fusion_runtime_core import FunctionSTT, FunctionTTS
+
+async def transcribe(pcm16: bytes) -> str:        # 16-bit mono PCM, 16 kHz
+    return await my_recogniser(pcm16)
+
+async def synthesize(text: str):                  # 16-bit mono PCM, at the rate you give below
+    async for pcm in my_voice.stream(text):
+        yield pcm
+
+engine = VoiceEngine(stt=FunctionSTT(transcribe), llm=BrainLLM(brain),
+                     tts=FunctionTTS(synthesize, sample_rate=24000))
+```
+
+A plain `def` works too and runs on a worker thread. Text-to-speech can return all the audio at
+once or yield it in pieces; either way it's sent on 100 ms at a time, so talking over the agent
+stops it quickly. A function that raises fails only that request, and the conversation goes on.
+`transcribe` may take `language=`, and `synthesize` may take `voice=` and `speed=`.
+
+**Speech models on the machine.** With `[speech]` installed, `Models` lists the speech models,
+downloads them, and opens one for the engine. It's built for an app's model picker:
+
+```python
+from fusion_runtime_core import Models
+
+models = Models()                     # or Models("~/Library/Application Support/MyApp/models")
+
+for model in models.list("stt"):      # "stt", "tts", or all of them
+    print(model.id, model.size_mb, model.license, model.installed)
+
+download = models.download("whisper-small", on_progress=lambda done, total: bar.set(done / total))
+await download                        # download.cancel() stops it within a moment
+models.delete("whisper-tiny.en")
+
+engine = VoiceEngine(stt=models.stt("whisper-small", language="en"),
+                     tts=models.tts("kokoro-v1.0", voice="af_heart"), llm=BrainLLM(brain))
+```
+
+Downloads come from Hugging Face, at a pinned revision, and only when `download()` is called:
+nothing is fetched when the package is imported, the list is read or a model is opened. Each file's
+size is checked, and its SHA-256 where Hugging Face publishes one, before it's put in place. A
+cancelled or broken download keeps what arrived, and the next `download()` carries on from there.
+The default folder is `FUSION_MODEL_DIR`, else `~/.cache/fusion-runtime/models`, the same one
+fusion-runtime uses, so a model downloaded by either is found by both. Kokoro's phoneme step uses
+espeak-ng, which is GPL-3.0: check that fits before you ship `[speech]` inside an app you distribute.
+
+For more control, implement `fusion_runtime_core.contract.STTRuntime` and `TTSRuntime` directly.
+The runtimes `Models` opens are such runtimes, and
 [`examples/bring_your_own_brain.py`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/examples/bring_your_own_brain.py)
 uses them when they're installed, or the built-in fakes (`fusion_runtime_core.testing.fakes`) when
 they aren't.

@@ -196,6 +196,43 @@ before the caller hears anything, so if your knowledge fits in a page or two, pu
 instead: that's faster than any search. And passages go into the prompt, so keep them short (a few
 sentences each, a few per search): long ones slow the model's first word.
 
+### An agent you already have
+
+If you've built an agent already (LangGraph, or your own code), it can answer instead of a prompt
+and a model. Keep it as it is, and give it to the agent file as `brain=`:
+
+```python
+from fusion_runtime import Agent, STT, TTS
+from my_agent import graph            # your LangGraph agent, unchanged
+
+agent = Agent(
+    brain=graph,
+    greeting="Hi, this is ShopKart. Which order can I help you with?",
+    stt=STT("whisper-tiny.en"),
+    tts=TTS("kokoro-v1.0", voice="af_heart"),
+)
+```
+
+`frun up`, `frun talk`, the browser page and phone calls all work as before. The agent keeps its
+own model, tools and memory; fusion speaks the words of its reply as they stream (not tool calls
+or results), and stops it when the caller talks over it.
+
+A graph with a checkpointer keeps one thread per call (the call's session id). A voice call can
+undo a turn in ways a chat can't: the caller talked over the reply, cut in while a tool was still
+running, or paused and carried on. When that happens, the turn is rebuilt from the checkpoint
+before it with what was really said, so the agent doesn't go on as if the caller heard words they
+didn't. A tool that ran during a rebuilt turn is gone from the graph's memory, so make tools that
+change things safe to run twice. `LangGraphBrain(graph, nodes=["agent"])` speaks only the nodes
+named, for a graph whose router or grader is also a model.
+
+Whether the agent uses its tools is up to its model, and very small ones often don't: in our tests
+Qwen 2.5 0.5B answered without looking anything up. Use a model known for tool calling.
+
+A function works too: `async def brain(messages)` that yields the reply's text. It gets the
+conversation as fusion keeps it (only what the caller heard; `messages[i].cut_off` marks a reply
+they talked over). A runnable version is
+[`examples/langgraph_agent.py`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/examples/langgraph_agent.py).
+
 ## On your own site
 
 ```html
@@ -269,6 +306,59 @@ A caller's first sound is soft, and the voice detector is only sure a frame or t
 the 256 ms before speech is sent along with it: a quick "No" or "Wait" said over the agent isn't
 clipped to "o" or "ait". `vad=VAD(pre_roll_ms=...)` changes it.
 
+A sound too short to be words isn't answered: a click, a cough, or the line connecting. Whisper
+still writes words for those ("Thank you." for a 160 ms sound as a phone call connected), so a turn
+with less than 250 ms of speech in it is dropped and logged as `turn.too_short`. Short real words
+are longer: a caller's "Okay" measured 480 ms. `vad=VAD(min_speech_ms=...)` changes it, and 0 turns
+it off.
+
+### Numbers read out in pieces
+
+People read out phone and order numbers a few digits at a time, with a pause between pieces. So
+when the words so far end in a number, the agent waits 1 s instead of half a second before
+answering. If the caller pauses longer and carries on while the agent has started answering, the
+two parts still become one turn: that's decided on the caller's own pause, so a number read out as
+"one zero … four three" reaches your agent as "1-0. 4, 3." in one message.
+
+On a call, people often wait for an "mm-hm" after each piece before going on. The agent can do that:
+
+```python
+from fusion_runtime import NumbersReadOut, Turns
+
+turns=Turns(wait_rules=[NumbersReadOut(acknowledge="Mm-hm.")])   # "Mm-hm." after each piece
+turns=Turns(wait_rules=[NumbersReadOut(acknowledge="repeat")])   # or read it back: "9, 8, 4, 5."
+```
+
+The acknowledgement is said while the caller's turn stays open, after they pause 600 ms on a piece
+of 3 or more digits. It isn't a reply: your agent isn't asked, it isn't kept in the conversation,
+and talking over it is the caller carrying on. When they stop, the agent answers 2 s after the last
+acknowledgement finished playing, with the whole number in one message. That makes the reply about
+2 s slower than usual, which is why it's off unless you turn it on. Each setting is an argument:
+`NumbersReadOut(wait_ms=1000, acknowledge=None, acknowledge_after_ms=600, then_wait_ms=2000, min_digits=3)`.
+
+`NumbersReadOut` is one wait rule, and you can write your own: a class with a `wait()` method
+that looks at the words so far and returns how long to wait, and what to say meanwhile if anything.
+
+```python
+from fusion_runtime import NumbersReadOut, Turns, Wait, WaitRule
+
+class SpellingOut(WaitRule):
+    """A name or code spelled letter by letter: "S, A, M ..." """
+    name = "spelling"
+
+    def wait(self, transcript, *, acknowledged="", language=None):
+        last = transcript.rstrip(" .,").rsplit(" ", 1)[-1]
+        return Wait(1200) if len(last) == 1 and last.isalpha() else None  # None: no opinion
+
+turns=Turns(wait_rules=[NumbersReadOut(), SpellingOut()])
+```
+
+`wait_rules` replaces the defaults, so keep `NumbersReadOut()` in the list if you want it, and pass
+`[]` for none. When more than one rule answers, the longest wait wins, and a turn detector's answer
+comes first. Rules are shared by every call, so they keep no state of their own. A rule that raises
+an error is logged (`turn.wait_rule_failed`) and skipped. Every turn's `turn.end_detected` says
+which rule set its wait, and `turn.acknowledged` is logged for each acknowledgement.
+
 ## Authentication
 
 ```bash
@@ -280,6 +370,9 @@ Without keys the server answers on `localhost` only, and `frun up --host 0.0.0.0
 start. `frun talk`, a backend or curl send the key in an `Authorization` header; a browser page
 gets a short-lived, single-use token from `POST /v1/sessions` instead, because a page can hold
 neither a secret nor a header.
+
+`frun token` prints a link with such a token in it. It has to be opened within a minute;
+`frun token --expires-in 600` gives it ten (up to an hour), and it still works only once.
 
 Concurrency caps, message and audio limits, idle timeouts, origin allowlists and proxy trust all
 have working defaults — see the docs.
@@ -475,7 +568,7 @@ engine = VoiceEngine(stt=my_speech_to_text, llm=BrainLLM(brain), tts=my_text_to_
 ```
 
 The brain can just as well call an agent of your own (LangChain, your own code): whatever it
-yields is spoken.
+yields is spoken. A compiled LangGraph graph needs no function at all: `BrainLLM(graph)`.
 
 It lives in this repo under [`core/`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/core/README.md),
 with a complete example, and `fusion-runtime` is built on it, so installing `fusion-runtime` gets
