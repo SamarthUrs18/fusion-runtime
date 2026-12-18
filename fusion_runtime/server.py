@@ -13,7 +13,7 @@ from typing import Optional
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 
 from fusion_runtime import __version__, web
 from fusion_runtime.agent import DEFAULT_PROMPT, Agent, greeting_for, load_agent
@@ -43,6 +43,7 @@ from fusion_runtime.security.limits import (
     OverLimit,
     SessionSlots,
 )
+from fusion_runtime.security.tokens import MAX_REQUESTED_TTL_S
 from fusion_runtime.telemetry import (
     LoopMonitor,
     SessionTrace,
@@ -387,6 +388,13 @@ async def _misconfigured(request: Request, exc: ConfigurationError) -> JSONRespo
         "code": "configuration_error", "message": str(exc), "retryable": False}})
 
 
+class SessionRequest(BaseModel):
+    """Optional. Without it, a token lives as long as the server's setting (60 s by default)."""
+
+    expires_in: Optional[int] = Field(None, ge=1, le=MAX_REQUESTED_TTL_S,
+                                      description="seconds the link may wait to be opened; still single use")
+
+
 class SessionResponse(BaseModel):
     """What a backend hands to its own page. The key never goes near a browser."""
 
@@ -396,7 +404,8 @@ class SessionResponse(BaseModel):
 
 
 @app.post("/v1/sessions", response_model=SessionResponse)
-async def create_session(request: Request, principal: Principal = Depends(require_key)):
+async def create_session(request: Request, body: Optional[SessionRequest] = None,
+                         principal: Principal = Depends(require_key)):
     """Mint a short-lived, single-use token for one browser session."""
     from fusion_runtime.config import TRUSTED_PROXY_ENV
 
@@ -422,7 +431,7 @@ async def create_session(request: Request, principal: Principal = Depends(requir
                  "Serve this behind TLS and use https:// (and wss:// for the WebSocket). A token in a URL "
                  "over plain http can be read by every hop in between."),
         )
-    minted = auth.tokens.mint(principal)
+    minted = auth.tokens.mint(principal, ttl_s=body.expires_in if body is not None else None)
     telemetry.emit("token.minted", stage="server", key=principal.label, expires_in_s=minted.expires_in)
     base = str(request.base_url).rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
     return SessionResponse(token=minted.token, expires_in=minted.expires_in,

@@ -25,6 +25,9 @@ from typing import Dict, Optional
 from fusion_runtime.security.keys import Principal
 
 DEFAULT_TTL_S = 60
+# The longest life a caller may ask for (POST /v1/sessions {"expires_in": ...}, `frun token
+# --expires-in`): enough to send someone a link to open in the next while. Still single use.
+MAX_REQUESTED_TTL_S = 3600
 TOKEN_BYTES = 24
 
 
@@ -46,11 +49,14 @@ class TokenStore:
         self._clock = clock
         self._tokens: Dict[str, _Entry] = {}
 
-    def mint(self, principal: Principal) -> Minted:
+    def mint(self, principal: Principal, ttl_s: Optional[int] = None) -> Minted:
+        """A new token. `ttl_s` asks for a lifetime other than the server's own, up to
+        MAX_REQUESTED_TTL_S (or the server's, if that is longer)."""
         self._purge()
+        life = self.ttl_s if ttl_s is None else max(1, min(int(ttl_s), max(self.ttl_s, MAX_REQUESTED_TTL_S)))
         token = secrets.token_urlsafe(TOKEN_BYTES)
-        self._tokens[token] = _Entry(principal=principal, expires_at=self._clock() + self.ttl_s)
-        return Minted(token=token, expires_in=self.ttl_s)
+        self._tokens[token] = _Entry(principal=principal, expires_at=self._clock() + life)
+        return Minted(token=token, expires_in=life)
 
     def redeem(self, token: Optional[str]) -> Optional[Principal]:
         """Spend a token. Returns who minted it, or None if it is unknown, expired

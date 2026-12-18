@@ -199,6 +199,24 @@ def test_a_wrong_key_says_nothing_useful(client):
     assert "expired" not in error["message"] and "unknown" not in error["message"]
 
 
+def test_a_token_can_be_asked_to_live_longer_but_not_for_ever():
+    now = [1000.0]
+    store = TokenStore(ttl_s=60, clock=lambda: now[0])
+    asked = store.mint(Principal(fingerprint="abc"), ttl_s=600)
+    capped = store.mint(Principal(fingerprint="abc"), ttl_s=10**9)
+    assert (asked.expires_in, capped.expires_in) == (600, 3600)
+    now[0] += 300
+    assert store.redeem(asked.token) is not None
+    assert store.redeem(asked.token) is None  # still single use
+
+
+def test_a_backend_can_ask_for_a_longer_lived_token(client):
+    headers = {"Authorization": f"Bearer {KEY}"}
+    assert client.post("/v1/sessions", headers=headers, json={"expires_in": 900}).json()["expires_in"] == 900
+    assert client.post("/v1/sessions", headers=headers, json={"expires_in": 7200}).status_code == 422
+    assert client.post("/v1/sessions", headers=headers, json={}).json()["expires_in"] == 60
+
+
 def test_a_backend_mints_a_token_for_its_page(client):
     minted = client.post("/v1/sessions", headers={"Authorization": f"Bearer {KEY}"})
     assert minted.status_code == 200

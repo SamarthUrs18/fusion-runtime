@@ -592,7 +592,7 @@ def test_token_prints_the_public_address_people_open(monkeypatch):
 
     asked = []
 
-    def fake_post(url, headers, timeout):
+    def fake_post(url, headers, timeout, json=None):
         asked.append(url)
         return httpx.Response(200, json={"token": "tok123", "expires_in": 60},
                               request=httpx.Request("POST", url))
@@ -606,6 +606,27 @@ def test_token_prints_the_public_address_people_open(monkeypatch):
     bad = runner.invoke(app, ["token", "--key", "frun_x", "--public-url", "abc.proxy.runpod.net"])
     assert bad.exit_code == 1 and "must start with https://" in bad.output
     assert len(asked) == 1  # refused before a token was spent on a link that can't open
+
+
+def test_token_can_ask_for_a_link_that_waits_longer(monkeypatch):
+    """A link sent to someone else is often opened after a minute has gone (pod test, 15 Dec)."""
+    import httpx
+
+    sent = []
+
+    def fake_post(url, headers, timeout, json=None):
+        sent.append(json)
+        return httpx.Response(200, json={"token": "tok", "expires_in": (json or {}).get("expires_in", 60)},
+                              request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    result = runner.invoke(app, ["token", "--key", "frun_x", "--expires-in", "600"])
+    assert result.exit_code == 0, result.output
+    assert sent == [{"expires_in": 600}] and "within 10 minutes" in result.output
+    plain = runner.invoke(app, ["token", "--key", "frun_x"])
+    assert sent[-1] is None and "within 60 seconds" in plain.output
+    too_long = runner.invoke(app, ["token", "--key", "frun_x", "--expires-in", "86400"])
+    assert too_long.exit_code != 0 and len(sent) == 2
 
 
 def test_token_without_a_key_says_how_to_get_one(monkeypatch):

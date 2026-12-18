@@ -79,6 +79,11 @@ def token(
         help="The address people open, when it differs from --url: a pod's proxy or your domain, "
              "e.g. https://abc123-8888.proxy.runpod.net. The token is still asked for at --url.",
     ),
+    expires_in: int = typer.Option(
+        None, "--expires-in", min=1, max=3600,
+        help="Seconds the link may wait to be opened (up to 3600). Default: the server's setting, "
+             "60 s unless FUSION_SESSION_TOKEN_TTL_S says otherwise. It still works only once.",
+    ),
 ) -> None:
     """Mint a session token and print a console URL you can open.
 
@@ -100,7 +105,8 @@ def token(
         raise typer.Exit(1)
     base = url.rstrip("/")
     try:
-        response = httpx.post(f"{base}/v1/sessions", headers={"Authorization": f"Bearer {key}"}, timeout=10)
+        response = httpx.post(f"{base}/v1/sessions", headers={"Authorization": f"Bearer {key}"}, timeout=10,
+                              json={"expires_in": expires_in} if expires_in else None)
     except httpx.HTTPError as e:
         typer.echo(f"Error: can't reach {base} ({e}). Is the server running? Start it with: frun up", err=True)
         raise typer.Exit(1)
@@ -114,4 +120,6 @@ def token(
     body = response.json()
     shown = public_url.rstrip("/") if public_url else base
     typer.echo(f"{shown}/?token={body['token']}")
-    typer.echo(f"\nOpen that in a browser within {body['expires_in']} seconds. It works once.")
+    seconds = body["expires_in"]
+    within = f"{seconds // 60} minutes" if seconds >= 120 and seconds % 60 == 0 else f"{seconds} seconds"
+    typer.echo(f"\nOpen that in a browser within {within}. It works once.")
