@@ -42,6 +42,8 @@ _EXPORTS = {
     "NumbersReadOut": "fusion_runtime_core.turns.numbers",
     "FunctionSTT": "fusion_runtime_core.speech",
     "FunctionTTS": "fusion_runtime_core.speech",
+    "SteadyPace": "fusion_runtime_core.turns.pace",
+    "TranscribePace": "fusion_runtime_core.contract.stt",
     "WaitRule": "fusion_runtime_core.contract.turn",
     "Wait": "fusion_runtime_core.contract.turn",
     "tool": "fusion_runtime.tools",
@@ -67,10 +69,12 @@ if TYPE_CHECKING:  # let editors and type checkers see the real names
     )
     from fusion_runtime.engine import PipelineOrchestrator, run_single_turn
     from fusion_runtime.tools import Tool, tool
+    from fusion_runtime_core.contract.stt import TranscribePace
     from fusion_runtime_core.contract.turn import Wait, WaitRule
     from fusion_runtime_core.langgraph_brain import LangGraphBrain
     from fusion_runtime_core.speech import FunctionSTT, FunctionTTS
     from fusion_runtime_core.turns.numbers import NumbersReadOut
+    from fusion_runtime_core.turns.pace import SteadyPace
 
 
 def __getattr__(name: str):

@@ -360,6 +360,26 @@ comes first. Rules are shared by every call, so they keep no state of their own.
 an error is logged (`turn.wait_rule_failed`) and skipped. Every turn's `turn.end_detected` says
 which rule set its wait, and `turn.acknowledged` is logged for each acknowledgement.
 
+**Slow speech models.** While someone talks, their words so far are transcribed every second. A model
+that needs longer than that (a bigger Whisper on a laptop's CPU) is asked less often, so it doesn't fall
+behind: it spends at most half the time on it. When they pause, whatever isn't transcribed yet always is,
+so no words are lost. Change the pace, or write your own:
+
+```python
+from fusion_runtime import SteadyPace, TranscribePace, Turns
+
+turns=Turns(transcribe_pace=SteadyPace(every_s=0.5))      # live text sooner, for a fast model
+
+class AtPauses(TranscribePace):
+    """Only when the caller pauses: for a slow model, when nothing reads the words live."""
+    name = "at-pauses"
+
+    def next_after(self, *, took_s, turn_s):   # how long the last pass took, speech so far
+        return None                            # or seconds of new speech until the next pass
+
+turns=Turns(transcribe_pace=AtPauses())
+```
+
 ## Authentication
 
 ```bash

@@ -165,6 +165,10 @@ class Turns:
     after `wait_ms` of silence, or a wait rule's wait after some words: by default
     a longer one after a number, which people read out in pieces. `wait_rules`
     replaces the defaults ([] for none); see fusion_runtime_core.contract.turn.WaitRule.
+
+    `transcribe_pace` is how often the caller is transcribed while still talking: every second by
+    default, less often when the speech model is slow. SteadyPace(every_s=0.5) changes that, and
+    you can write your own; see fusion_runtime_core.contract.stt.TranscribePace.
     """
 
     detector: Optional[Stage] = None
@@ -172,11 +176,13 @@ class Turns:
     interrupt_after_ms: Optional[int] = None  # speech over the agent before it stops
     resume_window_ms: Optional[int] = None  # pausing no longer than this and carrying on continues the same turn
     wait_rules: Optional[tuple] = None  # longer waits (and acknowledgements) after some words; None: the defaults
+    transcribe_pace: Optional[Any] = None  # how often a caller still talking is transcribed; None: the default
     options: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(self, detector: Union[str, Stage, None] = None, *, wait_ms: Optional[int] = None,
                  interrupt_after_ms: Optional[int] = None, resume_window_ms: Optional[int] = None,
-                 wait_rules: Optional[Sequence[Any]] = None, **options: Any) -> None:
+                 wait_rules: Optional[Sequence[Any]] = None, transcribe_pace: Optional[Any] = None,
+                 **options: Any) -> None:
         if isinstance(detector, str):
             detector = Stage(detector)
         elif detector is not None and not isinstance(detector, Stage):
@@ -197,6 +203,12 @@ class Turns:
                         f"Turns(wait_rules=...) takes rules with a wait(transcript, ...) method, such as "
                         f"NumbersReadOut(), got {rule!r}")
         object.__setattr__(self, "wait_rules", wait_rules)
+        if transcribe_pace is not None and (isinstance(transcribe_pace, type)
+                                            or not callable(getattr(transcribe_pace, "next_after", None))):
+            raise AgentError(
+                f"Turns(transcribe_pace=...) takes a pace with a next_after(took_s, turn_s) method, such as "
+                f"SteadyPace(), got {transcribe_pace!r}")
+        object.__setattr__(self, "transcribe_pace", transcribe_pace)
         object.__setattr__(self, "options", dict(options))
 
 
@@ -315,6 +327,10 @@ class Agent:
         rules = self.turns.wait_rules if self.turns is not None else None
         return list(rules) if rules is not None else None
 
+    def transcribe_pace(self) -> Optional[Any]:
+        """How often a caller still talking is transcribed, or None for the default."""
+        return self.turns.transcribe_pace if self.turns is not None else None
+
     def brain_runtime(self):
         """The brain as the engine's LLM, or None when this agent has a prompt and model instead."""
         if self.brain is None:
@@ -407,6 +423,7 @@ class Agent:
             "brain": self.brain_name(),
             "turn_detector": detector.ref if detector is not None else None,
             "wait_rules": [repr(rule) for rule in self.wait_rules()] if self.wait_rules() is not None else None,
+            "transcribe_pace": repr(self.transcribe_pace()) if self.transcribe_pace() is not None else None,
             "language": self.language,
             "tools": [t.name for t in self.tools] or None,
             "greeting_chars": len(self.greeting) if self.greeting else None,

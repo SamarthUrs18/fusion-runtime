@@ -30,6 +30,8 @@ _EXPORTS = {
     "FunctionSTT": "fusion_runtime_core.speech",
     "FunctionTTS": "fusion_runtime_core.speech",
     "Models": "fusion_runtime_core.models",
+    "SteadyPace": "fusion_runtime_core.turns.pace",
+    "TranscribePace": "fusion_runtime_core.contract.stt",
     "WaitRule": "fusion_runtime_core.contract.turn",
     "Wait": "fusion_runtime_core.contract.turn",
     "BargeInState": "fusion_runtime_core.engine.barge_in",

@@ -41,3 +41,27 @@ class STTRuntime(ModelRuntime):
         cancellation) instead of failing the whole batch. The engine sends at
         most `capabilities.max_batch` requests per call.
         """
+
+
+class TranscribePace:
+    """How often a turn is transcribed again while the person is still talking.
+
+    Only for following them as they speak (live text, wait rules and turn detectors that read the
+    words so far). When they pause, what hasn't been transcribed yet always is, so a slower pace
+    costs fresher words, never lost ones.
+
+    One pace is shared by every call at once, so keep no state on it. `next_after` is called on the
+    event loop after each pass, so it must be quick (no I/O). One that raises, or answers something
+    other than seconds, is logged once per call and the default pace takes over.
+    """
+
+    name: str = "pace"
+
+    def next_after(self, *, took_s: float, turn_s: float) -> Optional[float]:
+        """Seconds of new speech before the next pass, or None to wait until they pause (someone who
+        never does is still checked every 10 s or so).
+
+        took_s   how long this call's last pass took, waiting for the model included; 0 before the first
+        turn_s   seconds of speech in the turn so far
+        """
+        raise NotImplementedError

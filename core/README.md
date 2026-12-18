@@ -182,6 +182,11 @@ number in one message. The acknowledgement comes as a `{"type": "response", "ack
 event. Write your own rule by subclassing `WaitRule` (see `fusion_runtime_core.contract.turn`);
 `wait_rules=[]` turns the defaults off.
 
+**Slow speech models.** Someone still talking is transcribed every second, or less often when the
+model needs longer, so it doesn't fall behind; what's left is always transcribed when they pause.
+`transcribe_pace=SteadyPace(every_s=0.5)`, on `Voice` or `VoiceEngine`, changes that. For a pace of
+your own, subclass `TranscribePace` (see `fusion_runtime_core.contract.stt`).
+
 **Playback.** A reply usually takes longer to say than to make, so it is still playing after the
 engine has handed over all its audio. For talking over that part to stop it, the engine has to
 know it's still playing: report it with `barge_in.set_playing(True / False)`. On an

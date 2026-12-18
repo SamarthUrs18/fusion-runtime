@@ -36,10 +36,11 @@ class PipelineOrchestrator(VoiceEngine):
     PipelineConfig names.
     """
 
-    def __init__(self, config: PipelineConfig, *, llm=None, wait_rules=None):
+    def __init__(self, config: PipelineConfig, *, llm=None, wait_rules=None, transcribe_pace=None):
         """`llm`: a runtime to use as it is instead of resolving the config's LLM (an agent's
-        brain, as a BrainLLM). `wait_rules`: an agent's Turns(wait_rules=...), None for the defaults."""
-        super().__init__(config, llm=llm, wait_rules=wait_rules)
+        brain, as a BrainLLM). `wait_rules`, `transcribe_pace`: an agent's
+        Turns(wait_rules=..., transcribe_pace=...), None for the defaults."""
+        super().__init__(config, llm=llm, wait_rules=wait_rules, transcribe_pace=transcribe_pace)
         self._given = {"llm"} if llm is not None else set()
         self.vad = create_vad(config.vad)
         # Batching

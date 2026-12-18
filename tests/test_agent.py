@@ -122,6 +122,20 @@ def test_bad_timing_values_are_rejected():
         Turns(wait_ms=-5)
 
 
+def test_a_transcribe_pace_reaches_the_engine_and_a_wrong_one_is_explained():
+    from fusion_runtime import SteadyPace
+    from fusion_runtime.engine import PipelineOrchestrator
+
+    pace = SteadyPace(every_s=0.5)
+    agent = Agent(prompt="hi", turns=Turns(transcribe_pace=pace))
+    assert PipelineOrchestrator(agent.config(environ={}), transcribe_pace=agent.transcribe_pace()).transcribe_pace is pace
+    assert agent.describe()["transcribe_pace"] == "SteadyPace(every_s=0.5, max_busy=0.5)"
+    assert Agent(prompt="hi").transcribe_pace() is None
+    for wrong in (0.5, SteadyPace):  # a number, and the class instead of one made from it
+        with pytest.raises(AgentError, match="transcribe_pace"):
+            Turns(transcribe_pace=wrong)
+
+
 def test_a_stage_class_used_for_the_wrong_stage_is_caught():
     with pytest.raises(AgentError, match="TTS.*given as the llm model; use LLM"):
         Agent(prompt="hi", llm=TTS("kokoro-v1.0"))

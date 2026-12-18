@@ -29,7 +29,7 @@ from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence,
 from fusion_runtime_core.brain import BrainLLM
 from fusion_runtime_core.config import EngineSettings
 from fusion_runtime_core.contract.llm import LLMRuntime
-from fusion_runtime_core.contract.stt import STTRuntime
+from fusion_runtime_core.contract.stt import STTRuntime, TranscribePace
 from fusion_runtime_core.contract.tts import TTSRuntime
 from fusion_runtime_core.contract.turn import TurnDetector, WaitRule
 from fusion_runtime_core.engine.barge_in import BargeInState
@@ -88,7 +88,7 @@ class Voice:
     greeting_interruptible  False: talking over the greeting doesn't stop it
     instructions  a system prompt, when the brain wants one; it arrives as the first message
     settings   EngineSettings: when a turn ends, interruptions, sample rates
-    wait_rules, turn_detector  as in VoiceEngine
+    wait_rules, turn_detector, transcribe_pace  as in VoiceEngine
     models     a Models, or the folder named models are in; the default folder otherwise
     download   fetch a named model that isn't on this machine, from Hugging Face, when the voice
                loads. False: raise ModelNotFound instead, and nothing goes over the network
@@ -100,7 +100,7 @@ class Voice:
                  voice: Optional[str] = None, language: Optional[str] = None,
                  greeting: Optional[str] = None, greeting_interruptible: bool = True, instructions: str = "",
                  settings: Optional[EngineSettings] = None, wait_rules: Optional[Sequence[WaitRule]] = None,
-                 turn_detector: Optional[TurnDetector] = None,
+                 turn_detector: Optional[TurnDetector] = None, transcribe_pace: Optional[TranscribePace] = None,
                  models: Any = None, download: bool = True) -> None:
         self._brain = brain if isinstance(brain, LLMRuntime) else BrainLLM(brain)
         self._models = None
@@ -114,6 +114,7 @@ class Voice:
         self.greeting, self.instructions = (greeting or "").strip() or None, instructions
         self.greeting_interruptible = greeting_interruptible
         self._wait_rules, self._turn_detector = wait_rules, turn_detector
+        self._transcribe_pace = transcribe_pace
         self._download = download
         self.engine: Optional[VoiceEngine] = None  # made by load()
         self._loading: Optional[asyncio.Lock] = None
@@ -194,7 +195,7 @@ class Voice:
                 return
             engine = VoiceEngine(self.settings, stt=await self._open("stt", self._stt), llm=self._brain,
                                  tts=await self._open("tts", self._tts), turn_detector=self._turn_detector,
-                                 wait_rules=self._wait_rules)
+                                 wait_rules=self._wait_rules, transcribe_pace=self._transcribe_pace)
             try:
                 await engine.initialize()
             except BaseException:

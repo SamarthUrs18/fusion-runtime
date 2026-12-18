@@ -2,7 +2,8 @@
 
 Whisper-style models aren't streaming: they take a clip and return text. To
 show partial transcripts and find the end of a turn, the engine re-transcribes
-the turn's audio so far every `step_s` seconds of new speech. When the user
+the turn's audio so far as new speech arrives, every second or less often when
+the model is slow (`turns/pace.py`). When the user
 pauses, whatever was said since the last partial is transcribed too
 (`TurnTranscriber.finalize`), so a turn never ends on a stale transcript that
 is missing its last words. This strategy lives in the engine, not in a
@@ -10,14 +11,19 @@ runtime, so every such model gets it and a real streaming model can replace
 it later.
 """
 import asyncio
+import math
 import time
 from dataclasses import dataclass
 from typing import AsyncIterator, Awaitable, Callable, Optional
 
-from fusion_runtime_core.contract import AdapterError, Transcript
+from fusion_runtime_core.contract import AdapterError, TranscribePace, Transcript
+from fusion_runtime_core.telemetry import describe_error, telemetry
+from fusion_runtime_core.turns.pace import SteadyPace
 
 SAMPLE_RATE = 16000
 BYTES_PER_SAMPLE = 2
+# With a pace that waits for a pause (None), someone who never pauses is still checked this often
+NO_PAUSE_S = 10.0
 
 
 @dataclass
@@ -59,28 +65,54 @@ class TurnTranscriber:
     """
 
     def __init__(self, transcribe: Transcribe, step_s: float = 1.0, max_window_s: float = 30.0,
-                 min_final_s: float = 0.15):
+                 min_final_s: float = 0.15, pace: Optional[TranscribePace] = None):
         self._transcribe = transcribe
-        self.step_bytes = int(step_s * SAMPLE_RATE) * BYTES_PER_SAMPLE
+        self._pace = pace if pace is not None else SteadyPace(step_s)
+        self._last_took_s = 0.0  # kept from turn to turn: the model's speed doesn't change with them
         self.max_bytes = int(max_window_s * SAMPLE_RATE) * BYTES_PER_SAMPLE
         self.min_final_bytes = int(min_final_s * SAMPLE_RATE) * BYTES_PER_SAMPLE
         self.buffer = bytearray()
         self.transcribed_bytes = 0  # how much of the buffer the latest transcript covers
+        self._asked_bytes = 0  # how much of it the latest pass covers, finished or not
         self.epoch = 0
+        self.step_bytes: Optional[int] = self._next_step()  # new speech before the next pass; None: not until a pause
 
     @property
     def untranscribed_bytes(self) -> int:
         return len(self.buffer) - self.transcribed_bytes
 
+    def due_s(self) -> float:
+        """Seconds from one transcript to the next while the person keeps talking."""
+        step_s = NO_PAUSE_S if self.step_bytes is None else self.step_bytes / BYTES_PER_SAMPLE / SAMPLE_RATE
+        return step_s + self._last_took_s
+
     def reset(self) -> None:
         self.buffer.clear()
-        self.transcribed_bytes = 0
+        self.transcribed_bytes = self._asked_bytes = 0
         self.epoch += 1
+        self.step_bytes = self._next_step()
+
+    def _next_step(self) -> Optional[int]:
+        turn_s = len(self.buffer) / BYTES_PER_SAMPLE / SAMPLE_RATE
+        try:
+            seconds = self._pace.next_after(took_s=self._last_took_s, turn_s=turn_s)
+            if seconds is None:
+                return None
+            if isinstance(seconds, bool) or not isinstance(seconds, (int, float)) or not math.isfinite(seconds) or seconds <= 0:
+                raise ValueError(f"next_after() answers seconds above 0, or None, not {seconds!r}")
+        except Exception as e:
+            name = getattr(self._pace, "name", None) or type(self._pace).__name__
+            self._pace = SteadyPace()  # for the rest of the call, so this is logged once
+            telemetry.emit("stt.pace_failed", level="warning", stage="stt", pace=name, error=describe_error(e, "stt"),
+                           impact="the default pace is used for the rest of the call")
+            return self._next_step()
+        return int(seconds * SAMPLE_RATE) * BYTES_PER_SAMPLE
 
     async def feed(self, chunk: bytes) -> Optional[PartialTranscript]:
-        """Add speech; transcribe the turn again once `step_s` of new speech has arrived."""
+        """Add speech; transcribe the turn again once the pace's amount of new speech has arrived."""
         self.buffer.extend(chunk)
-        if self.untranscribed_bytes >= self.step_bytes:
+        # Counted from the latest pass, finished or not: one that's running has those words already
+        if self.step_bytes is not None and len(self.buffer) - self._asked_bytes >= self.step_bytes:
             return await self._run()
         return None
 
@@ -93,8 +125,11 @@ class TurnTranscriber:
     async def _run(self) -> Optional[PartialTranscript]:
         epoch, covered = self.epoch, len(self.buffer)
         window = bytes(self.buffer[-self.max_bytes:]) if covered > self.max_bytes else bytes(self.buffer)
+        self._asked_bytes = covered
         started = time.perf_counter()
         result = await self._transcribe(window)
+        self._last_took_s = time.perf_counter() - started
+        self.step_bytes = self._next_step()
         if epoch != self.epoch:
             return None  # the turn ended while this ran: its words belong to that turn
         self.transcribed_bytes = max(self.transcribed_bytes, covered)
@@ -102,7 +137,7 @@ class TurnTranscriber:
         return PartialTranscript(
             text=text,
             confidence=result.confidence if result.confidence is not None else 0.0,
-            latency_ms=(time.perf_counter() - started) * 1000,
+            latency_ms=self._last_took_s * 1000,
             language=result.language,
             audio_bytes=covered,
         )

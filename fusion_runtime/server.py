@@ -141,6 +141,8 @@ async def startup():
         given["llm"] = agent.brain_runtime()  # Agent(brain=...): it answers, not a model
     if agent is not None and agent.wait_rules() is not None:
         given["wait_rules"] = agent.wait_rules()  # Turns(wait_rules=[...])
+    if agent is not None and agent.transcribe_pace() is not None:
+        given["transcribe_pace"] = agent.transcribe_pace()  # Turns(transcribe_pace=...)
     orchestrator = PipelineOrchestrator(config, **given)
     await orchestrator.initialize()
     if agent is not None and agent.tools:

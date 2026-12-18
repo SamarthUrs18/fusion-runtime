@@ -22,6 +22,7 @@ from fusion_runtime_core.contract import (
     ModelSpec,
     STTRequest,
     STTRuntime,
+    TranscribePace,
     TTSRequest,
     TTSRuntime,
     TurnDetector,
@@ -66,7 +67,8 @@ class VoiceEngine:
 
     def __init__(self, config=None, *, stt: Optional[STTRuntime] = None, llm: Optional[LLMRuntime] = None,
                  tts: Optional[TTSRuntime] = None, turn_detector: Optional[TurnDetector] = None,
-                 wait_rules: Optional[Sequence[WaitRule]] = None):
+                 wait_rules: Optional[Sequence[WaitRule]] = None,
+                 transcribe_pace: Optional[TranscribePace] = None):
         self.config = config if config is not None else EngineSettings()
         # Model runtimes, shared by every conversation. Loaded by initialize().
         self.stt: Optional[STTRuntime] = stt
@@ -78,6 +80,9 @@ class VoiceEngine:
         # Rules for longer waits (and acknowledgements) after some words, numbers read out in pieces
         # by default (see fusion_runtime_core.contract.turn.WaitRule). None: the defaults; [] none.
         self.wait_rules: Optional[List[WaitRule]] = list(wait_rules) if wait_rules is not None else None
+        # How often a turn is transcribed while the person is still talking (see
+        # fusion_runtime_core.turns.pace). None: every second, less often when the model is slow.
+        self.transcribe_pace: Optional[TranscribePace] = transcribe_pace
         # What each stage's model resolved to, when something resolved them (fusion-runtime does)
         self.resolved_models: dict = {}
 
@@ -632,7 +637,7 @@ class VoiceEngine:
         # Re-transcribe the turn so far as speech arrives (see engine/streaming.py). Turn
         # detection reaches the transcriber through turn_state, to transcribe the last
         # words during a pause and to start the next turn.
-        transcriber = TurnTranscriber(transcribe)
+        transcriber = TurnTranscriber(transcribe, pace=self.__dict__.get("transcribe_pace"))
         if turn_state is not None:
             async def finalize():
                 try:
@@ -645,6 +650,7 @@ class VoiceEngine:
 
             turn_state.finalize_transcript = finalize
             turn_state.start_next_turn = transcriber.reset
+            turn_state.next_transcript_s = transcriber.due_s
         stream = transcriber.stream(vad_filtered, reset_signal=stt_reset)
         while True:
             try:
@@ -1107,8 +1113,13 @@ class VoiceEngine:
                     # accurate signal in that case.
                     idle_ms = caller_pause_ms((time.monotonic() - last_stt_activity) * 1000)
                     idle_ceiling = threshold if not vad_ok else threshold + 1500
+                    due = getattr(turn_state, "next_transcript_s", None)
+                    if due is not None:  # a slow model's next words are further apart: that isn't silence
+                        idle_ceiling += max(0.0, due() * 1000 - 1500)
                     if idle_ms >= idle_ceiling:
                         await last_words_transcribed()
+                        if pending_transcript.strip() != text:
+                            continue  # there were new words after all: they're still talking
                         record_turn_end("no_new_words" if vad_ok else "no_vad_idle", threshold,
                                         pending_transcript.strip(), p, rule_name, idle_ms=idle_ms)
                         turn_ready.set()
