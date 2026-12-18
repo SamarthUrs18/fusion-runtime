@@ -60,13 +60,18 @@ someone does that pass. `B904` (`raise ... from e`) is off the ruff gate for the
 Two packages, one repo, always released together at the same version:
 
 ```
-core/fusion_runtime_core/     fusion-runtime-core: the voice engine, numpy + onnxruntime only
+core/fusion_runtime_core/     fusion-runtime-core: the voice engine; numpy + onnxruntime, the rest is optional extras
 ├── contract/     the interface every model runtime implements
 ├── engine/       the conversation loop (VoiceEngine), scheduler, barge-in, streaming, text
 ├── vad/          Silero on onnxruntime (the model ships here), per-turn speech state
 ├── turns/        turn detectors
-├── audio/        echo cancellation and resampling
+├── audio/        echo cancellation and resampling; the mic and speakers as one stream ([audio])
+├── runtimes/     one adapter per engine, not per model ([speech]; llama.cpp's is in fusion_runtime)
+├── catalog/      model catalog, install checks, downloads
 ├── telemetry/    events, per-turn timelines, sinks
+├── voice.py      Voice: an agent you can talk to, on top of the engine
+├── models.py     Models: list, download and open speech models
+├── speech.py     FunctionSTT, FunctionTTS: any function as speech
 ├── brain.py      BrainLLM: any agent function as the LLM
 ├── config.py     plain settings, the same names and defaults as fusion_runtime/config.py
 ├── tools.py      @tool functions
@@ -74,13 +79,12 @@ core/fusion_runtime_core/     fusion-runtime-core: the voice engine, numpy + onn
 
 fusion_runtime/               fusion-runtime: models, server, calls, CLI, on top of the core
 ├── cli/          frun commands, one file per command
-├── catalog/      model catalog, install checks, downloads
-├── runtimes/     one adapter per engine, not per model
+├── runtimes/     the in-process language model (llama.cpp)
 ├── engine/       PipelineOrchestrator: the core's engine, loading models from a config
 ├── security/     keys, session tokens, limits, origins
 ├── web/          the console and the browser client
 ├── telemetry/    Prometheus metrics on the core's hub
-├── vad/  audio/  testing/  phone/
+├── phone/        phone calls: Twilio, Exotel, Plivo
 ```
 
 Code that moved into the core keeps its old `fusion_runtime.*` import path: that path *is* the

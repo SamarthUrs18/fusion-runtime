@@ -11,9 +11,9 @@
 
 `fusion-runtime-core` is the real-time voice engine from
 [fusion-runtime](https://github.com/SamarthUrs18/fusion-runtime), as its own small package: voice
-detection, turn taking, interruptions and speaking early, plus an echo canceller. No torch and no
-speech models. It needs only numpy and onnxruntime, so it fits inside a desktop app or an
-existing agent. Importing it turns off onnxruntime's built-in Microsoft usage telemetry; to
+detection, turn taking, interruptions, speaking early and echo cancellation. No torch. It needs only
+numpy and onnxruntime, so it fits inside a desktop app or an existing agent; speech models and the
+microphone are optional extras. Importing it turns off onnxruntime's built-in Microsoft usage telemetry; to
 keep that on, set `ORT_DISABLE_TELEMETRY=0` before the import. If your app imports onnxruntime
 before this package, set `ORT_DISABLE_TELEMETRY=1` yourself: onnxruntime reads it only once, when
 it's imported (you'll get a warning when this happens).
@@ -29,17 +29,83 @@ model list and downloads your app can show:
 pip install "fusion-runtime-core[speech]"
 ```
 
+And with this machine's microphone and speakers, echo cancelled (Linux also needs
+`sudo apt install libportaudio2`):
+
+```bash
+pip install "fusion-runtime-core[speech,audio]"
+```
+
 If you want a complete self-hosted voice agent (Whisper, an LLM, Kokoro, a WebSocket server and
 phone calls), install `fusion-runtime` instead. It is built on this package and installs it for you.
+
+## Talk to your agent
+
+```python
+from openai import AsyncOpenAI
+from fusion_runtime_core import Voice
+
+llm = AsyncOpenAI(base_url="http://localhost:11434/v1", api_key="unused")   # any OpenAI-compatible API
+
+async def brain(messages):           # the conversation in, your LLM's reply out
+    reply = await llm.chat.completions.create(
+        model="llama3.1:8b", stream=True,
+        messages=[{"role": m.role, "content": m.content} for m in messages])
+    async for chunk in reply:
+        if chunk.choices and chunk.choices[0].delta.content:
+            yield chunk.choices[0].delta.content   # spoken a sentence at a time, as it arrives
+
+voice = Voice(brain=brain, stt="whisper-tiny.en", tts="kokoro-v1.0",
+              greeting="Hi, how can I help?")
+voice.talk()                         # this machine's mic and speakers, until Ctrl+C
+```
+
+That's a whole voice agent. Put your own agent in the brain instead of the model (LangChain, your
+own code): whatever it yields is spoken, and it keeps its own memory and tools. A compiled LangGraph
+graph needs no function: `Voice(brain=graph, ...)`.
+
+`talk()` removes the agent's own voice from the microphone, so you can talk over it on laptop
+speakers as well as on headphones. For the first second or so of its first reply the microphone
+stays closed, while it learns which of the two you're on and what your room sounds like.
+
+In an app with its own audio, use `run()`. Each call is one conversation, and one `Voice` can hold
+several at once:
+
+```python
+voice.on("interrupted", speaker.flush)             # they talked over the agent: stop playing, now
+
+async for audio in voice.run(mic_chunks(), playing=speaker.is_playing):
+    speaker.play(audio)                            # 16-bit mono PCM at voice.output_rate
+```
+
+- **`mic_chunks()`** yields 16-bit mono PCM at 16 kHz (`EngineSettings.sample_rate`), without the
+  agent's own voice in it if it plays on speakers (see *Echo* below).
+- **`playing`** says whether the agent is coming out of the speaker right now. A reply is made faster
+  than it's said, so this is what lets people talk over the end of one. Without it, audio is taken to
+  play in real time as you receive it.
+- **`voice.on(event, handler)`** hears `transcript`, `response`, `interrupted`, `error`, `download`
+  and the rest (`fusion_runtime_core.voice.EVENTS`). A handler gets the event if it takes an argument.
+  `run(..., on_event=...)` gets one conversation's events only.
+- **`stt` and `tts`** are names of [speech models](#your-own-speech-and-models), downloaded when the
+  voice first loads (`download=False` raises instead, and nothing goes over the network), or your own
+  `FunctionSTT` and `FunctionTTS`. `await voice.load()` gets them ready before the first conversation.
+- **`await voice.talk_async()`** is `talk()` for async code and notebooks.
+
+**Echo.** In an app that plays through speakers, the agent's voice comes back into the microphone.
+If your audio system cancels echo already (browsers and phones do), there's nothing to do. Otherwise
+`fusion_runtime_core.audio.duplex_audio.DuplexAudio` is the microphone and speakers as one
+echo-cancelled stream, and `audio.echo_canceller` is the canceller alone, for audio you handle yourself.
 
 ## What's in it
 
 | Piece | Module |
 |---|---|
+| An agent you can talk to: the simple way in | `fusion_runtime_core.Voice` |
 | Voice detection: Silero VAD on onnxruntime. The model ships in the package, so nothing is downloaded. One loaded model serves any number of audio streams. | `fusion_runtime_core.vad.silero_onnx` |
 | Turn taking: a real end of turn vs. a pause to think | `fusion_runtime_core.turns`, `fusion_runtime_core.vad.turn` |
 | Interruptions (barge-in) | `fusion_runtime_core.engine.barge_in` |
-| Echo cancellation and resampling, numpy only. You connect it to your own audio: each block of microphone audio goes in with the speaker audio played alongside it. The engine doesn't do this on its own yet; fusion-runtime's `frun talk` does it for you. | `fusion_runtime_core.audio.echo_canceller` |
+| This machine's microphone and speakers as one stream, echo cancelled (`[audio]`) | `fusion_runtime_core.audio.duplex_audio` |
+| Echo cancellation and resampling, numpy only, for audio you handle yourself: each block of microphone audio goes in with the speaker audio played alongside it | `fusion_runtime_core.audio.echo_canceller` |
 | Speaking early: splitting a streamed reply into speakable pieces | `fusion_runtime_core.engine.text`, `.engine.streaming` |
 | Dead-audio and format checks | `fusion_runtime_core.engine.audio_watch`, `.engine.audio_format` |
 | The conversation loop itself, given its speech models and a brain | `fusion_runtime_core.VoiceEngine` |
@@ -48,10 +114,10 @@ phone calls), install `fusion-runtime` instead. It is built on this package and 
 | Plug-in contracts for speech-to-text, text-to-speech, LLM and turn detector | `fusion_runtime_core.contract` |
 | Telemetry: structured events and per-turn timelines | `fusion_runtime_core.telemetry` |
 
-## A conversation with your own agent
+## Full control: `VoiceEngine`
 
-Your LLM writes the replies; the engine speaks them. Here it's a model behind an OpenAI-compatible
-API (Ollama on this machine; vLLM, llama.cpp's llama-server and hosted APIs work the same way):
+`Voice` is a thin layer over `VoiceEngine`, which you can also drive yourself. Everything below
+about brains, numbers, failed turns and speech is true of both:
 
 ```python
 from openai import AsyncOpenAI
@@ -142,7 +208,9 @@ call in it doesn't stall the engine: other conversations, and listening in this 
 But a thread can't be stopped from outside: when the user cuts in, the call (or the piece being
 made) runs to its end before the brain is closed. For a brain that stops mid-wait, use `async def`.
 
-**Your own speech.** Any function becomes speech-to-text or text-to-speech: Apple speech, a cloud
+## Your own speech, and models
+
+Any function becomes speech-to-text or text-to-speech: Apple speech, a cloud
 API, a model you load yourself.
 
 ```python

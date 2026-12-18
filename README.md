@@ -21,8 +21,9 @@ silence wait you can configure. Medians of 31 turns on real calls, tool lookups 
 Interruptions are honoured mid-sentence.
 
 **Bring your own agent.** Already have one? `pip install fusion-runtime-core` puts the voice layer
-in front of it: voice detection, turn taking and interruptions, with numpy and onnxruntime only
-(no torch, no models). Your agent keeps its own memory and tools.
+in front of it: voice detection, turn taking and interruptions, with numpy and onnxruntime only.
+Speech models and the microphone are optional extras, and nothing needs torch. Your agent keeps its
+own memory and tools.
 [The voice engine →](#just-the-voice-engine-fusion-runtime-core)
 
 **Answers real phone calls.** Point your own Twilio number at it (Exotel and Plivo too), and the
@@ -546,13 +547,17 @@ for a queue worker, a test, or a batch job over recorded calls — with no serve
 
 ### Just the voice engine: `fusion-runtime-core`
 
-Already have an agent or an app, and want it to talk? `pip install fusion-runtime-core` is the
-voice engine alone: it hears when the user has finished, speaks your agent's reply as it streams,
-and stops the moment they talk over it. No torch and no models: numpy and onnxruntime only.
+Already have an agent or an app, and want it to talk? `fusion-runtime-core` is the voice engine
+alone, with no server: it hears when the user has finished, speaks your agent's reply as it
+streams, and stops the moment they talk over it.
+
+```bash
+pip install "fusion-runtime-core[speech,audio]"
+```
 
 ```python
 from openai import AsyncOpenAI
-from fusion_runtime_core import BrainLLM, VoiceEngine
+from fusion_runtime_core import Voice
 
 llm = AsyncOpenAI(base_url="http://localhost:11434/v1", api_key="unused")   # any OpenAI-compatible API
 
@@ -564,11 +569,26 @@ async def brain(messages):           # the conversation in, your LLM's reply out
         if chunk.choices and chunk.choices[0].delta.content:
             yield chunk.choices[0].delta.content   # spoken a sentence at a time, as it arrives
 
-engine = VoiceEngine(stt=my_speech_to_text, llm=BrainLLM(brain), tts=my_text_to_speech)
+voice = Voice(brain=brain, stt="whisper-tiny.en", tts="kokoro-v1.0",
+              greeting="Hi, how can I help?")
+voice.talk()                         # this machine's mic and speakers, until Ctrl+C
 ```
 
-The brain can just as well call an agent of your own (LangChain, your own code): whatever it
-yields is spoken. A compiled LangGraph graph needs no function at all: `BrainLLM(graph)`.
+The brain can just as well call an agent of your own: whatever it yields is spoken. A compiled
+LangGraph graph needs no function at all: `Voice(brain=graph, ...)`. `talk()` removes the agent's
+own voice from the microphone, so speakers work as well as headphones. In an app with its own
+audio, use `run()`:
+
+```python
+voice.on("interrupted", speaker.flush)             # they talked over the agent: stop playing, now
+
+async for audio in voice.run(mic_chunks(), playing=speaker.is_playing):
+    speaker.play(audio)                            # 16-bit mono PCM at voice.output_rate
+```
+
+`[speech]` is Whisper and Kokoro, downloaded the first time (about 400 MB), and `[audio]` is the
+microphone and speakers. With neither, the package is numpy and onnxruntime only, and any function
+can be the speech-to-text and text-to-speech. None of it needs torch.
 
 It lives in this repo under [`core/`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/core/README.md),
 with a complete example, and `fusion-runtime` is built on it, so installing `fusion-runtime` gets
