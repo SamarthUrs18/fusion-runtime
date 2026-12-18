@@ -160,7 +160,25 @@ class _WhisperWithGuesses:
         self.segments = segments
 
     def transcribe(self, audio, **options):
+        self.options = options
         return iter(self.segments), _Info()
+
+
+async def test_whisper_gets_room_for_what_could_have_been_said_and_one_retry():
+    """On words cut in half it can repeat itself until it runs out of room: 20 s for 3 s of speech."""
+    from fusion_runtime.runtimes.ctranslate2.stt import CTranslate2STT
+
+    async def options_for(seconds, **options):
+        stt = CTranslate2STT(ModelSpec(stage="stt", runtime="ctranslate2", model="whisper", options=options))
+        stt.model = _WhisperWithGuesses([_Segment(" Hello.", 0.01)])
+        await stt.transcribe([STTRequest(audio=b"\x01\x00" * int(16000 * seconds))])
+        return stt.model.options
+
+    short = await options_for(3)
+    assert short["max_new_tokens"] == 122 and short["temperature"] == [0.0, 0.4]
+    assert short["max_new_tokens"] > 3 * 27.5  # Kannada spoken fast, the densest language measured
+    assert (await options_for(20))["max_new_tokens"] is None  # Whisper's own limit is tighter
+    assert (await options_for(3, temperatures=[0.0]))["temperature"] == [0.0]
 
 
 async def _transcribe(segments, **options):

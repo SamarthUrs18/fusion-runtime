@@ -6,7 +6,8 @@ fine-tunes) with the same code. The engine decides when to transcribe
 
 Options (from config): device (auto | cpu | cuda), compute_type (auto | int8 |
 float16 | ...), beam_size, vad_filter, language (default when a request has
-none), cpu_threads, warmup (default true), no_speech_threshold, max_batch.
+none), cpu_threads, warmup (default true), no_speech_threshold, max_batch,
+temperatures (decoding tries, in order; default 0.0 then 0.4).
 
 Batches: callers' windows that arrive while the model is busy go through in one
 CTranslate2 call (the encoder and decoder run once for all of them), the way
@@ -33,7 +34,7 @@ from fusion_runtime_core.contract import (
 
 # Settings this runtime reads (the resolver refuses others, so a typo doesn't pass silently)
 OPTIONS = ("device", "compute_type", "language", "beam_size", "vad_filter", "no_speech_threshold", "cpu_threads",
-           "warmup", "max_batch")
+           "warmup", "max_batch", "temperatures")
 
 DEFAULT_GPU_BATCH = 8
 
@@ -46,6 +47,22 @@ WHISPER_SAMPLE_RATE = 16000
 # leaked audio that produced a hallucination was 0.68. Segments above this are
 # dropped rather than answered.
 DEFAULT_NO_SPEECH_THRESHOLD = 0.6
+
+# On audio cut in the middle of a word, which is what following someone as they talk gives it,
+# Whisper sometimes repeats itself until it runs out of room, then tries again at up to five higher
+# temperatures: 3 s of speech took Whisper small 20 s instead of 1.2 s (19 Dec 2026). So it gets
+# room for what could have been said and no more, and one more try. The densest language measured,
+# Kannada spoken fast, needs about 27 tokens a second.
+TOKENS_PER_S = 30
+EXTRA_TOKENS = 32
+MOST_TOKENS = 200  # above this, Whisper's own limit does
+DEFAULT_TEMPERATURES = (0.0, 0.4)
+
+
+def _token_limit(audio_bytes: int) -> Optional[int]:
+    """The most tokens this much speech can need, or None where Whisper's own limit is close enough."""
+    limit = EXTRA_TOKENS + int(TOKENS_PER_S * audio_bytes / 2 / WHISPER_SAMPLE_RATE)
+    return limit if limit <= MOST_TOKENS else None
 
 
 class CTranslate2STT(STTRuntime):
@@ -143,6 +160,8 @@ class CTranslate2STT(STTRuntime):
             vad_filter=options.get("vad_filter", True),
             condition_on_previous_text=False,  # each call is one self-contained window
             initial_prompt=prompt,
+            max_new_tokens=_token_limit(len(pcm)),
+            temperature=list(options.get("temperatures") or DEFAULT_TEMPERATURES),
         )
         threshold = options.get("no_speech_threshold", DEFAULT_NO_SPEECH_THRESHOLD)
         kept, dropped = [], []
@@ -192,10 +211,11 @@ class CTranslate2STT(STTRuntime):
             tokenizers.append(tokenizer)
             prompts.append(model.get_prompt(tokenizer, previous, without_timestamps=True))
 
+        limit = _token_limit(max(len(pcm) for pcm, _, _ in items))  # one limit for the batch: its longest clip's
         results = model.model.generate(
             encoder_output, prompts,
             beam_size=options.get("beam_size", 1),
-            max_length=model.max_length,
+            max_length=model.max_length if limit is None else min(model.max_length, max(map(len, prompts)) + limit),
             suppress_blank=True,
             suppress_tokens=list(get_suppressed_tokens(tokenizers[0], [-1])),
             return_scores=True,
