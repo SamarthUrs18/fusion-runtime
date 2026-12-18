@@ -101,11 +101,16 @@ class Telemetry:
             self.log_content = log_content
             self._configured = True
 
-    def configure_from_env(self) -> None:
-        """FUSION_LOG_FORMAT (pretty|json|off), FUSION_LOG_LEVEL, FUSION_LOG_CONTENT (1 to include text)."""
+    @property
+    def configured(self) -> bool:
+        return self._configured
+
+    def configure_from_env(self, level: str = "info") -> None:
+        """FUSION_LOG_FORMAT (pretty|json|off), FUSION_LOG_LEVEL, FUSION_LOG_CONTENT (1 to include text).
+        `level` is used when FUSION_LOG_LEVEL isn't set."""
         self.configure(
             format=os.getenv("FUSION_LOG_FORMAT", "pretty"),
-            level=os.getenv("FUSION_LOG_LEVEL", "info"),
+            level=os.getenv("FUSION_LOG_LEVEL", level),
             log_content=os.getenv("FUSION_LOG_CONTENT", "0").lower() in ("1", "true", "yes"),
         )
 

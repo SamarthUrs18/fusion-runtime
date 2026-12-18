@@ -20,6 +20,7 @@ except PackageNotFoundError:  # source checkout that was never pip-installed
 # Public names load on first use: importing one small piece (the voice detector, the echo
 # canceller) doesn't load the whole engine.
 _EXPORTS = {
+    "Voice": "fusion_runtime_core.voice",
     "VoiceEngine": "fusion_runtime_core.engine.orchestrator",
     "run_single_turn": "fusion_runtime_core.engine.orchestrator",
     "BrainLLM": "fusion_runtime_core.brain",

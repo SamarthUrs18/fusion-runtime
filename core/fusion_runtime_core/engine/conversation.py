@@ -140,7 +140,8 @@ class Conversation:
         """
         if not self.greeting:
             return self.system_prompt
-        return (f"{self.system_prompt}\n\nThe call has started and you have already said: "
+        before = f"{self.system_prompt}\n\n" if self.system_prompt else ""
+        return (f"{before}The call has started and you have already said: "
                 f"\"{self.greeting}\" Don't greet the caller again.")
 
     def forget_carried(self) -> None:
