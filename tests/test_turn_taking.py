@@ -18,6 +18,7 @@ model loading is needed.
 """
 import asyncio
 import contextlib
+import time
 
 import pytest
 from fusion_runtime.config import PipelineConfig
@@ -103,6 +104,8 @@ async def hold_then_grow_silence(turn_state: TurnState, hold_ms: float):
     while True:
         elapsed_ms = (loop.time() - start) * 1000
         turn_state.silence_ms = max(0.0, elapsed_ms - hold_ms)
+        # every turn had a sentence's worth of speech, so none is too short to answer
+        turn_state.speech_ms = max(turn_state.speech_ms, 1000.0)
         await asyncio.sleep(0.01)
 
 
@@ -218,6 +221,7 @@ class TestTurnTiming:
         orch = make_orchestrator(min_confident_ms=100, min_silence_ms=400)
         turn_state = TurnState()
         turn_state.vad_active = True
+        turn_state.speech_ms = 1000.0  # a sentence's worth, so it isn't too short to answer
         turn_state.silence_ms = 0.0  # held at 0 throughout — "still speaking"
 
         gen = orch._llm_stage(
@@ -239,6 +243,7 @@ class TestTurnTiming:
         orch = make_orchestrator(min_confident_ms=100, min_silence_ms=400)
         turn_state = TurnState()
         turn_state.vad_active = True
+        turn_state.speech_ms = 1000.0  # a sentence's worth, so it isn't too short to answer
         turn_state.silence_ms = 0.0  # never crosses either threshold
 
         async def finite_stt_stream():
@@ -263,6 +268,7 @@ class TestTurnTiming:
         orch = make_orchestrator(min_confident_ms=100, min_silence_ms=400)
         turn_state = TurnState()
         turn_state.vad_active = True
+        turn_state.speech_ms = 1000.0  # a sentence's worth, so it isn't too short to answer
         turn_state.silence_ms = 0.0
 
         async def growing_stt_stream():
@@ -422,6 +428,79 @@ class TestResumedTurns:
         assert calls[1] == ["sys", "Hello.", "Hi!", "What are your hours?"]
 
 
+class TestNumbersReadOutInPieces:
+    """13 Dec: "my order number is one zero" ... 0.75 s ... "four three" was answered in two halves,
+    and on 15 Dec "it is 1 0" was looked up as order 104."""
+
+    async def test_words_ending_in_a_number_wait_longer(self):
+        orch = make_orchestrator(min_silence_ms=400)
+        results = await first_reply_times(orch, "My order number is 1-0.", [0.6, 1.4])
+        assert results[0] is None, "answered the first half of a number after the usual wait"
+        assert results[-1] == "ok"
+
+    async def test_number_wait_zero_turns_it_off(self):
+        orch = make_orchestrator(min_silence_ms=400)
+        orch.config.turn_detection.number_wait_ms = 0
+        assert (await first_reply_times(orch, "My order number is 1-0.", [0.7]))[-1] == "ok"
+
+    async def test_a_turn_detector_decides_instead(self):
+        orch = make_orchestrator(min_confident_ms=100, min_silence_ms=400, detector=FakeDetector(probability=0.95))
+        assert (await first_reply_times(orch, "Order 1042.", [0.5]))[-1] == "ok"
+
+
+async def resumed_calls(pause_s: float, cut_in_after_s: float, window_ms: int = 200):
+    """The caller says "Hello.", pauses `pause_s`, and carries on; the cut-in counts `cut_in_after_s`
+    after the reply started. Returns what the brain was asked each time."""
+    orch = make_orchestrator(min_silence_ms=50)
+    orch.config.turn_detection.resume_window_ms = window_ms
+    calls = []
+    replied = asyncio.Event()
+
+    class RecordingLLM:
+        async def generate(self, request):
+            calls.append([m.content for m in request.messages])
+            replied.set()
+            yield LLMChunk(text="Hi!")
+            await asyncio.sleep(1)  # still answering when the caller carries on
+            yield LLMChunk(finish_reason="stop")
+
+    orch.llm = RecordingLLM()
+    barge_in = BargeInState()
+    turn_state = TurnState()
+    driver = asyncio.create_task(hold_then_grow_silence(turn_state, hold_ms=0))
+
+    async def stt():
+        stopped = time.monotonic()
+        turn_state.speech_ended_at = stopped  # on the audio's arrival clock
+        yield PartialTranscript(text="Hello.", confidence=1.0, latency_ms=0)
+        await replied.wait()
+        await asyncio.sleep(cut_in_after_s)
+        barge_in.fire(speech_started_at=stopped + pause_s)
+        turn_state.speech_ended_at = time.monotonic()
+        turn_state.speech_ms = 1000.0  # the cut-in was words, not a click
+        yield PartialTranscript(text="My name is Priya.", confidence=1.0, latency_ms=0)
+
+    try:
+        async for _ in orch._llm_stage(stt(), "sys", turn_state=turn_state, barge_in=barge_in,
+                                       conversation=Conversation("sys")):
+            pass
+    finally:
+        driver.cancel()
+    return calls
+
+
+class TestResumedOnTheCallersOwnPause:
+    async def test_a_short_pause_joins_even_when_the_cut_in_counted_late(self):
+        """The cut-in counts after the wait before answering, the speech it takes and any lag: here
+        long after the window, but the caller only paused 100 ms."""
+        calls = await resumed_calls(pause_s=0.1, cut_in_after_s=0.4)
+        assert calls[1] == ["sys", "Hello. My name is Priya."]
+
+    async def test_a_long_pause_is_a_new_turn_even_when_the_cut_in_counted_quickly(self):
+        calls = await resumed_calls(pause_s=2.0, cut_in_after_s=0.05)  # after "Hi!" was said
+        assert calls[1] == ["sys", "Hello.", "Hi!", "My name is Priya."]
+
+
 if __name__ == "__main__":
     pytest.main([__file__, "-v"])
 
@@ -505,3 +584,158 @@ async def test_late_last_words_are_answered_not_dropped():
         driver.cancel()
         await gen.aclose()
 
+
+
+async def say_turns(orch, turns, trace=None):
+    """Each (speech_ms, words) is said, then a pause long enough to end it. Returns the replies' tokens."""
+    turn_state = TurnState(vad_active=True)
+
+    async def stt():
+        for speech_ms, words in turns:
+            turn_state.silence_ms = 0.0
+            turn_state.speech_ms = speech_ms
+            yield PartialTranscript(text=words, confidence=1.0, latency_ms=0)
+            for _ in range(30):  # 300 ms of silence, past the 50 ms wait
+                await asyncio.sleep(0.01)
+                turn_state.silence_ms += 10
+
+    return [token async for token in orch._llm_stage(stt(), "sys", turn_state=turn_state, trace=trace)
+            if isinstance(token, str)]
+
+
+class TestTooShortToBeWords:
+    """Phone calls, 15 Dec: a 160 ms sound as the call connected came out of Whisper as
+    "Thank you." and was answered right after the greeting. Short real words measure 380-600 ms
+    to the voice detector (a caller's "Okay" was 480 ms), so VAD min_speech_ms (250) sits between."""
+
+    async def test_a_sound_too_short_to_be_words_is_not_answered(self):
+        from fusion_runtime.telemetry.trace import SessionTrace
+
+        sink = ListSink()
+        telemetry.add_sink(sink)
+        orch = make_orchestrator(min_silence_ms=50)
+        try:
+            await say_turns(orch, [(160, "Thank you."), (480, "Okay.")], trace=SessionTrace())
+        finally:
+            telemetry.remove_sink(sink)
+        assert orch.llm.user_messages == ["Okay."], "the blip was answered, or joined the real turn"
+        dropped = sink.named("turn.too_short")
+        assert len(dropped) == 1 and dropped[0].attrs["speech_ms"] == 160 and dropped[0].attrs["needed_ms"] == 250
+        assert "text" not in dropped[0].attrs, "what was said is logged only when content logging is on"
+        assert [e.attrs["outcome"] for e in sink.named("turn.summary")][0] == "too_short"
+
+    async def test_short_real_words_are_answered(self):
+        orch = make_orchestrator(min_silence_ms=50)
+        await say_turns(orch, [(384, "No."), (250, "Hi.")])
+        assert orch.llm.user_messages == ["No.", "Hi."]
+
+    async def test_min_speech_ms_sets_the_bar_and_zero_turns_it_off(self):
+        orch = make_orchestrator(min_silence_ms=50)
+        orch.config.vad.min_speech_ms = 500
+        await say_turns(orch, [(480, "Okay."), (600, "Where is my order?")])
+        assert orch.llm.user_messages == ["Where is my order?"]
+
+        orch = make_orchestrator(min_silence_ms=50)
+        orch.config.vad.min_speech_ms = 0
+        await say_turns(orch, [(30, "Thank you.")])
+        assert orch.llm.user_messages == ["Thank you."]
+
+    async def test_without_the_voice_detector_every_turn_counts(self):
+        """No detector, no measure of speech: dropping turns then would drop all of them."""
+        orch = make_orchestrator(min_silence_ms=50)
+        turn_state = TurnState(vad_active=False)
+
+        async def stt():
+            yield PartialTranscript(text="Hello.", confidence=1.0, latency_ms=0)
+
+        async for _ in orch._llm_stage(stt(), "sys", turn_state=turn_state):
+            pass
+        assert orch.llm.user_messages == ["Hello."]
+
+
+async def say_with_pauses(orch, pieces, barge_in=None, trace=None):
+    """The caller says each (words, pause_s) and pauses; returns (what was emitted, the brain's questions)."""
+    turn_state = TurnState(vad_active=True)
+    emitted = []
+
+    async def stt():
+        heard = ""
+        for words, pause_s in pieces:
+            heard = f"{heard} {words}".strip()
+            turn_state.silence_ms = 0.0
+            turn_state.speech_ms = max(turn_state.speech_ms, 1000.0)
+            yield PartialTranscript(text=heard, confidence=1.0, latency_ms=0)
+            for _ in range(int(pause_s * 100)):
+                await asyncio.sleep(0.01)
+                turn_state.silence_ms += 10
+
+    tokens = [t async for t in orch._llm_stage(stt(), "sys", emitted.append, turn_state=turn_state,
+                                                barge_in=barge_in, trace=trace, conversation=Conversation("sys"))]
+    return emitted, tokens
+
+
+class TestWaitRules:
+    """People read out phone numbers a few digits at a time and wait for an "mm-hm" before going on."""
+
+    async def test_each_piece_is_acknowledged_and_the_number_answered_once(self):
+        from fusion_runtime_core.turns.numbers import NumbersReadOut
+
+        orch = make_orchestrator(min_silence_ms=50)
+        orch.wait_rules = [NumbersReadOut(400, acknowledge="Mm-hm.", acknowledge_after_ms=100, then_wait_ms=300)]
+        emitted, tokens = await say_with_pauses(orch, [("My number is 98 45", 0.25), ("32 10", 0.6)])
+        said = [e["text"] for e in emitted if e.get("type") == "response"]
+        assert said[:2] == ["Mm-hm.", "Mm-hm."] and all(e.get("acknowledgement") for e in emitted[:2])
+        assert orch.llm.user_messages == ["My number is 98 45 32 10"], "answered a piece, not the whole number"
+        assert tokens.count("Mm-hm.") == 2
+
+    async def test_read_back(self):
+        from fusion_runtime_core.turns.numbers import NumbersReadOut
+
+        orch = make_orchestrator(min_silence_ms=50)
+        orch.wait_rules = [NumbersReadOut(400, acknowledge="repeat", acknowledge_after_ms=100, then_wait_ms=300)]
+        emitted, _ = await say_with_pauses(orch, [("It's 98 45", 0.25), ("32 10", 0.6)])
+        assert [e["text"] for e in emitted if e.get("acknowledgement")] == ["9, 8, 4, 5.", "3, 2, 1, 0."]
+
+    async def test_the_acknowledgement_is_not_kept_in_the_conversation(self):
+        from fusion_runtime_core.turns.numbers import NumbersReadOut
+
+        orch = make_orchestrator(min_silence_ms=50)
+        seen = []
+
+        class RecordingLLM:
+            async def generate(self, request):
+                seen.append([(m.role, m.content) for m in request.messages])
+                yield LLMChunk(text="Thanks.")
+                yield LLMChunk(finish_reason="stop")
+
+        orch.llm = RecordingLLM()
+        orch.wait_rules = [NumbersReadOut(400, acknowledge="Mm-hm.", acknowledge_after_ms=100, then_wait_ms=300)]
+        await say_with_pauses(orch, [("It's 98 45", 0.25), ("32 10", 0.6)])
+        assert seen == [[("system", "sys"), ("user", "It's 98 45 32 10")]]
+
+    async def test_no_rules_means_the_usual_wait(self):
+        orch = make_orchestrator(min_silence_ms=50)
+        orch.wait_rules = []
+        await say_with_pauses(orch, [("My number is 98 45", 0.25), ("32 10", 0.4)])
+        assert orch.llm.user_messages == ["My number is 98 45", "My number is 98 45 32 10"]
+
+    async def test_a_failing_rule_is_logged_and_skipped(self):
+        from fusion_runtime_core.contract.turn import WaitRule
+
+        class Broken(WaitRule):
+            name = "broken"
+
+            def wait(self, transcript, **_):
+                raise RuntimeError("bug in the rule")
+
+        sink = ListSink()
+        telemetry.add_sink(sink)
+        orch = make_orchestrator(min_silence_ms=50)
+        orch.wait_rules = [Broken()]
+        try:
+            await say_with_pauses(orch, [("Hello.", 0.3), ("Bye.", 0.3)])
+        finally:
+            telemetry.remove_sink(sink)
+        assert orch.llm.user_messages == ["Hello.", "Hello. Bye."] or orch.llm.user_messages[0] == "Hello."
+        failed = sink.named("turn.wait_rule_failed")
+        assert len(failed) == 1 and failed[0].attrs["rule"] == "broken"

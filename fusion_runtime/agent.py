@@ -20,6 +20,14 @@ Tools are plain functions the model can call mid-call (see fusion_runtime.tools)
 
     agent = Agent(prompt="...", llm=LLM("http://localhost:8000/v1", model_name="..."), tools=[order_status])
 
+An agent you already have (a LangGraph graph, or a function that streams a reply) can be the
+brain instead of a prompt and a model. It keeps its own instructions, tools and memory; fusion
+does the voice:
+
+    from my_agent import graph
+
+    agent = Agent(brain=graph, stt="whisper-tiny.en", tts=TTS("kokoro-v1.0", voice="af_heart"))
+
 The agent is the product, so it lives in code: versioned, reviewed, and it
 holds the tools. Secrets never belong here — those come from
 environment variables (`api_key_env`, `HF_TOKEN`).
@@ -150,21 +158,25 @@ class Turns:
 
         Turns(wait_ms=500, interrupt_after_ms=300)
         Turns("my_package.turns:MyDetector", wait_ms=400)   # with a turn detector model
+        Turns(wait_rules=[NumbersReadOut(acknowledge="Mm-hm.")])  # "mm-hm" after each piece of a number
 
     A detector predicts whether the caller is done, which shortens or lengthens
     the wait (see fusion_runtime.contract.turn). Without one, the agent answers
-    after `wait_ms` of silence.
+    after `wait_ms` of silence, or a wait rule's wait after some words: by default
+    a longer one after a number, which people read out in pieces. `wait_rules`
+    replaces the defaults ([] for none); see fusion_runtime_core.contract.turn.WaitRule.
     """
 
     detector: Optional[Stage] = None
     wait_ms: Optional[int] = None  # silence before the agent answers
     interrupt_after_ms: Optional[int] = None  # speech over the agent before it stops
-    resume_window_ms: Optional[int] = None  # speaking again this soon continues the same turn
+    resume_window_ms: Optional[int] = None  # pausing no longer than this and carrying on continues the same turn
+    wait_rules: Optional[tuple] = None  # longer waits (and acknowledgements) after some words; None: the defaults
     options: Dict[str, Any] = field(default_factory=dict)
 
     def __init__(self, detector: Union[str, Stage, None] = None, *, wait_ms: Optional[int] = None,
                  interrupt_after_ms: Optional[int] = None, resume_window_ms: Optional[int] = None,
-                 **options: Any) -> None:
+                 wait_rules: Optional[Sequence[Any]] = None, **options: Any) -> None:
         if isinstance(detector, str):
             detector = Stage(detector)
         elif detector is not None and not isinstance(detector, Stage):
@@ -175,6 +187,16 @@ class Turns:
             if value is not None and (not isinstance(value, int) or isinstance(value, bool) or value < 0):
                 raise AgentError(f"Turns({name}=...) must be a whole number of milliseconds, got {value!r}")
             object.__setattr__(self, name, value)
+        if wait_rules is not None:
+            if isinstance(wait_rules, (str, bytes)) or not hasattr(wait_rules, "__iter__"):
+                raise AgentError(f"Turns(wait_rules=...) is a list of rules, got {type(wait_rules).__name__}")
+            wait_rules = tuple(wait_rules)
+            for rule in wait_rules:
+                if not callable(getattr(rule, "wait", None)):
+                    raise AgentError(
+                        f"Turns(wait_rules=...) takes rules with a wait(transcript, ...) method, such as "
+                        f"NumbersReadOut(), got {rule!r}")
+        object.__setattr__(self, "wait_rules", wait_rules)
         object.__setattr__(self, "options", dict(options))
 
 
@@ -225,6 +247,10 @@ class Agent:
     greeting: Optional[str] = None  # said when a caller connects, before they speak; None = wait for them
     greeting_interruptible: bool = True  # False: always heard in full ("this call may be recorded")
     profile: str = "development"  # the defaults everything above is applied to: development (laptops), production (GPU)
+    # An agent you already have, answering in place of prompt + llm: a compiled LangGraph graph,
+    # LangGraphBrain(graph, ...), or a function (see fusion_runtime_core.brain). It brings its own
+    # instructions, tools and memory.
+    brain: Any = None
     source: Optional[Path] = None  # the file it was loaded from, when it came from one
 
     def __post_init__(self) -> None:
@@ -239,6 +265,8 @@ class Agent:
             self.greeting = self.greeting.strip()
         for stage in ("stt", "llm", "tts"):
             setattr(self, stage, Stage.of(getattr(self, stage), stage))
+        if self.brain is not None:
+            self._check_brain()
         if self.turns is not None and not isinstance(self.turns, Turns):
             raise AgentError(f"turns takes Turns(...), got {type(self.turns).__name__}")
         if self.vad is not None and not isinstance(self.vad, VAD):
@@ -250,9 +278,60 @@ class Agent:
         except ToolError as e:
             raise AgentError(str(e)) from None
 
+    def _check_brain(self) -> None:
+        from fusion_runtime_core.langgraph_brain import LangGraphBrain, is_langgraph
+
+        if self.llm is not None:
+            raise AgentError("brain= answers in place of llm=: remove llm=... (the brain picks its own model)")
+        if self.tools:
+            raise AgentError("the brain brings its own tools: give them to your agent, not to Agent(tools=...)")
+        is_graph = is_langgraph(self.brain) or isinstance(self.brain, LangGraphBrain)
+        if is_graph and self.prompt != DEFAULT_PROMPT:
+            raise AgentError("a LangGraph brain keeps its own instructions: put the prompt in your graph "
+                             "and remove prompt=... here")
+        if not is_graph and not callable(self.brain):
+            raise AgentError(f"brain takes a compiled LangGraph graph or a function that returns the reply, "
+                             f"not {type(self.brain).__name__}")
+
+    @property
+    def instructions(self) -> str:
+        """The system prompt the conversation starts with: the prompt, or for a brain, the prompt
+        only if one was given (a brain has its own)."""
+        if self.brain is not None and self.prompt == DEFAULT_PROMPT:
+            return ""
+        return self.prompt
+
+    def brain_name(self) -> Optional[str]:
+        if self.brain is None:
+            return None
+        graph = getattr(self.brain, "graph", self.brain)
+        name = getattr(graph, "name", None)
+        if isinstance(name, str) and name and name != "LangGraph":
+            return name
+        return getattr(self.brain, "__qualname__", None) or type(self.brain).__name__
+
+    def wait_rules(self) -> Optional[list]:
+        """The turn's wait rules, or None for the defaults (a longer wait after a number)."""
+        rules = self.turns.wait_rules if self.turns is not None else None
+        return list(rules) if rules is not None else None
+
+    def brain_runtime(self):
+        """The brain as the engine's LLM, or None when this agent has a prompt and model instead."""
+        if self.brain is None:
+            return None
+        from fusion_runtime_core.brain import BrainLLM
+
+        return BrainLLM(self.brain, name=self.brain_name())
+
     def config(self, environ: Optional[Mapping[str, str]] = None):
         """This agent as a PipelineConfig: profile defaults, the agent on top, then the environment."""
-        from fusion_runtime.config import PROFILES, profile_choices, with_env_overrides
+        from fusion_runtime.config import (
+            LLM_MODEL_ENV,
+            LLM_URL_ENV,
+            PROFILES,
+            profile_choices,
+            with_env_overrides,
+        )
 
         if self.profile not in PROFILES:
             raise AgentError(f"unknown profile {self.profile!r}; choose one of: {profile_choices()}")
@@ -300,6 +379,15 @@ class Agent:
             if updates:
                 parts["vad"] = config.vad.model_copy(update=updates)
 
+        if self.brain is not None:
+            env = os.environ if environ is None else environ
+            moved = [name for name in (LLM_URL_ENV, LLM_MODEL_ENV) if env.get(name)]
+            if moved:
+                raise AgentError(f"{' and '.join(moved)} would replace the LLM, but this agent's brain answers: "
+                                 f"unset {' and '.join(moved)}")
+            # Nothing to resolve, download or start for this stage: the engine is handed the brain
+            parts["llm"] = config.llm.model_copy(update={"runtime": "brain", "model": self.brain_name()})
+
         # Environment last: a deployment can point the LLM elsewhere or change the
         # waits without editing the agent (see fusion_runtime.config.with_env_overrides).
         return with_env_overrides(config.model_copy(update=parts) if parts else config, environ)
@@ -314,9 +402,11 @@ class Agent:
         return {k: v for k, v in {
             "agent": self.name or (self.source.stem if self.source else None),
             "source": str(self.source) if self.source else None,
-            "prompt_chars": len(self.prompt),
+            "prompt_chars": len(self.instructions) or None,
             "stt": model_of("stt"), "llm": model_of("llm"), "tts": model_of("tts"),
+            "brain": self.brain_name(),
             "turn_detector": detector.ref if detector is not None else None,
+            "wait_rules": [repr(rule) for rule in self.wait_rules()] if self.wait_rules() is not None else None,
             "language": self.language,
             "tools": [t.name for t in self.tools] or None,
             "greeting_chars": len(self.greeting) if self.greeting else None,

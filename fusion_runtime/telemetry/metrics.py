@@ -111,6 +111,8 @@ class TelemetryMetrics:
                                      registry=r)
         self.interruptions = Counter("fusion_interruptions", "Barge-ins that stopped a reply", registry=r)
         self.echo_discarded = Counter("fusion_echo_discarded", "User turns discarded as the bot's own echo", registry=r)
+        self.turns_too_short = Counter("fusion_turns_too_short",
+                                       "Sounds too short to be words (VAD min_speech_ms), not answered", registry=r)
         self.scheduler_wait = Histogram("fusion_scheduler_wait_seconds", "Time a request waited for a model slot",
                                         ["stage"], buckets=LATENCY_BUCKETS, registry=r)
         self.scheduler_rejected = Counter("fusion_scheduler_rejected", "Requests refused because a model was at capacity",
@@ -194,6 +196,8 @@ class TelemetryMetrics:
             self.interruptions.inc()
         elif name == "echo.discarded":
             self.echo_discarded.inc()
+        elif name == "turn.too_short":
+            self.turns_too_short.inc()
         elif name == "event_loop.lag":
             self.loop_lag.set(a.get("max_lag_ms", 0) / 1000)
         elif name == "event_loop.stall":

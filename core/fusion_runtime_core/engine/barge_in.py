@@ -110,6 +110,9 @@ class BargeInState:
     interrupted: asyncio.Event = field(default_factory=asyncio.Event)
     speaking_since: Optional[float] = None
     fired_at: Optional[float] = None  # time.monotonic() of the latest interruption
+    # When the caller started the speech that cut in, on the audio's arrival clock (None if unknown).
+    # Earlier than fired_at by the speech it took to count, plus any lag in checking it.
+    speech_started_at: Optional[float] = None
     _fired: bool = False
     # Held off: this speech must be heard in full (a greeting that says "this call is recorded").
     # Ends when the client reports it finished playing, or when the next reply starts.
@@ -145,6 +148,14 @@ class BargeInState:
         self.speaking_since = time.monotonic()
         self.interrupted.clear()
 
+    def mark_acknowledging(self):
+        """A short acknowledgement said while the caller is still taking their turn ("Mm-hm."). Said in
+        full: talking over it is the caller carrying on, not cutting in, so it never fires. Recorded on
+        its own, so the last reply's record (what was heard of it) is left as it was settled."""
+        self._fired = False
+        self.protected = True
+        self.reply = SpokenReply()
+
     def mark_idle(self):
         self.generating = False
         self.interrupted.clear()
@@ -159,9 +170,10 @@ class BargeInState:
             self.speaking_since = None
             self.protected = False  # the protected speech has been heard in full
 
-    def fire(self):
+    def fire(self, speech_started_at: Optional[float] = None):
         """Record an interruption: cancels in-flight generation and stops
         watching until the next reply starts."""
         self._fired = True
         self.fired_at = time.monotonic()
+        self.speech_started_at = speech_started_at
         self.interrupted.set()

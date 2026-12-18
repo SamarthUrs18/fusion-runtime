@@ -21,6 +21,12 @@ class TurnState:
     # VAD heard something since this turn started, words or not. Lets a turn of noise
     # that never became words be dropped instead of staying open.
     heard_speech: bool = False
+    # How much of this turn the voice detector scored as speech, in ms. A turn shorter than
+    # VAD min_speech_ms is a click, a cough or a line connecting, not words, and isn't answered.
+    speech_ms: float = 0.0
+    # When the voice detector last heard speech, on the audio's arrival clock (time.monotonic),
+    # or None when audio isn't arriving in real time. Measures the caller's own pause.
+    speech_ended_at: Optional[float] = None
     # This turn's speech so far (16-bit PCM, 16 kHz), kept only when the turn
     # detector uses audio; trimmed to the most recent seconds.
     speech_audio: bytearray = field(default_factory=bytearray)

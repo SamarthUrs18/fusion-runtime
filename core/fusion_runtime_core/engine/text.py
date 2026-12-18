@@ -88,3 +88,16 @@ def words(text: str) -> List[str]:
     )
     cleaned = _NO_SPACE_SCRIPTS.sub(lambda m: f" {m.group(0)} ", cleaned)
     return cleaned.split()
+
+
+def ends_in_number(text: str) -> bool:
+    """Whether the words so far end in a digit, punctuation aside: "my order is 1-0.", "4, 3".
+
+    Numbers are read out in pieces with pauses between ("one zero ... four three"), and Whisper
+    writes the digits in any language, so this needs no per-language word lists. It only makes
+    the wait before answering longer (Turns number_wait_ms); it never ends a turn.
+    """
+    trimmed = text.rstrip()
+    while trimmed and (unicodedata.category(trimmed[-1])[0] in "PZ" or trimmed[-1] in CLOSING_MARKS):
+        trimmed = trimmed[:-1]
+    return bool(trimmed) and unicodedata.category(trimmed[-1]) == "Nd"

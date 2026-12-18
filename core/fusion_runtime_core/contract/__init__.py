@@ -34,4 +34,10 @@ from fusion_runtime_core.contract.llm import (
 )
 from fusion_runtime_core.contract.stt import STTRequest, STTResult, STTRuntime, Transcript
 from fusion_runtime_core.contract.tts import AudioChunk, TTSRequest, TTSRuntime
-from fusion_runtime_core.contract.turn import TurnDetector, TurnPrediction, TurnRequest
+from fusion_runtime_core.contract.turn import (
+    TurnDetector,
+    TurnPrediction,
+    TurnRequest,
+    Wait,
+    WaitRule,
+)

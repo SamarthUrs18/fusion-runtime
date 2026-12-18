@@ -165,6 +165,10 @@ class TurnDetectionConfig(BaseModel):
     options: Dict[str, Any] = Field(default_factory=dict)  # passed to the detector as they are
 
     min_silence_ms: int = 500  # the wait before the agent speaks
+    # The wait instead when the words so far end in a number ("my order is 1-0"): people read numbers
+    # out in pieces with a pause between, and answering the first piece looks up the wrong order.
+    # Only longer than min_silence_ms counts; a turn detector's answer takes its place. 0 = off.
+    number_wait_ms: int = 1000
     min_confident_silence_ms: int = 300  # when the detector says the user is likely done
     max_silence_ms: int = 1800  # when the detector says the user is likely mid-thought
     likely_threshold: float = 0.85
@@ -173,9 +177,9 @@ class TurnDetectionConfig(BaseModel):
     detector_audio_s: float = 8.0  # most recent speech kept for detectors that use audio
     detector_history_messages: int = 6  # recent messages given to detectors that use history
 
-    # Speaking again this soon after a turn ended (and cutting off the reply)
-    # continues that turn instead of starting a new one: "hello ... my name is"
-    # reaches the LLM as one message. 0 turns this off.
+    # Speaking again this soon after pausing (and cutting off the reply) continues that turn
+    # instead of starting a new one: "hello ... my name is" reaches the LLM as one message.
+    # Measured from when the caller stopped to when they started again. 0 turns this off.
     resume_window_ms: int = 1500
 
     # How long the caller must talk over the agent before it stops (interruption).

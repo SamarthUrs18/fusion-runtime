@@ -79,7 +79,7 @@ class Conversation:
             return None
         turn = [Message(role="user", content=user_text), *steps]
         if reply_text:
-            turn.append(Message(role="assistant", content=reply_text))
+            turn.append(Message(role="assistant", content=reply_text, cut_off=interrupted))
         self._turns.append(turn)
         if len(self._turns) > max(self.max_messages, 0):  # keep memory bounded on long calls
             del self._turns[:len(self._turns) - max(self.max_messages, 0)]
@@ -98,7 +98,7 @@ class Conversation:
             return
         heard = heard.strip()
         if heard:
-            stored[-1] = Message(role="assistant", content=heard)
+            stored[-1] = Message(role="assistant", content=heard, cut_off=True)
             return
         stored.pop()
         if len(stored) == 1:  # only the user's words are left

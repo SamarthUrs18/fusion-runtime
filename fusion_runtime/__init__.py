@@ -38,6 +38,12 @@ _EXPORTS = {
     "Turns": "fusion_runtime.agent",
     "VAD": "fusion_runtime.agent",
     "load_agent": "fusion_runtime.agent",
+    "LangGraphBrain": "fusion_runtime_core.langgraph_brain",
+    "NumbersReadOut": "fusion_runtime_core.turns.numbers",
+    "FunctionSTT": "fusion_runtime_core.speech",
+    "FunctionTTS": "fusion_runtime_core.speech",
+    "WaitRule": "fusion_runtime_core.contract.turn",
+    "Wait": "fusion_runtime_core.contract.turn",
     "tool": "fusion_runtime.tools",
     "Tool": "fusion_runtime.tools",
     "PipelineOrchestrator": "fusion_runtime.engine",
@@ -61,6 +67,10 @@ if TYPE_CHECKING:  # let editors and type checkers see the real names
     )
     from fusion_runtime.engine import PipelineOrchestrator, run_single_turn
     from fusion_runtime.tools import Tool, tool
+    from fusion_runtime_core.contract.turn import Wait, WaitRule
+    from fusion_runtime_core.langgraph_brain import LangGraphBrain
+    from fusion_runtime_core.speech import FunctionSTT, FunctionTTS
+    from fusion_runtime_core.turns.numbers import NumbersReadOut
 
 
 def __getattr__(name: str):

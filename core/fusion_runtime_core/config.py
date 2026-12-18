@@ -32,6 +32,7 @@ class TurnSettings:
     options: Dict[str, Any] = field(default_factory=dict)
 
     min_silence_ms: int = 500  # the wait before the agent speaks
+    number_wait_ms: int = 1000  # the wait when the words end in a number, read out in pieces; 0 = off
     min_confident_silence_ms: int = 300  # when a detector says the user is likely done
     max_silence_ms: int = 1800  # when a detector says the user is likely mid-thought
     likely_threshold: float = 0.85
@@ -40,7 +41,7 @@ class TurnSettings:
     detector_audio_s: float = 8.0
     detector_history_messages: int = 6
 
-    resume_window_ms: int = 1500  # speaking again this soon continues the last turn; 0 = off
+    resume_window_ms: int = 1500  # the caller speaking again this soon after a pause continues the turn; 0 = off
     barge_in_min_speech_ms: int = 300  # how long the user must talk over the agent to stop it
     # A turn whose brain or model fails is reported (an error event) and the conversation goes
     # on; this many failures in a row end it. 0 = never.

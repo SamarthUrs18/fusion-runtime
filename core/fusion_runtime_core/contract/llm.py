@@ -27,6 +27,10 @@ class Message:
     name: Optional[str] = None
     tool_call_id: Optional[str] = None  # for role="tool": which call this answers
     tool_calls: Tuple[ToolCall, ...] = ()  # for role="assistant": the calls it asked for
+    # For role="assistant": the user talked over this reply, and `content` is only the part they
+    # heard. Never sent to a model (it gets the heard words alone, with no marker a small model
+    # could copy); it's for agents that keep their own history (BrainLLM) and for logs.
+    cut_off: bool = False
 
 
 @dataclass(kw_only=True)

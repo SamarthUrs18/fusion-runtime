@@ -13,6 +13,9 @@ be a model (an LLM runtime), or an agent you already have, with its own memory, 
 
     engine = VoiceEngine(stt=..., llm=BrainLLM(my_agent), tts=...)
 
+A compiled LangGraph graph works as it is, `BrainLLM(graph)`, with its own memory and tools (see
+fusion_runtime_core.langgraph_brain). For anything else, a few lines of function do it.
+
 The function may be an async generator (best: speech starts with the first sentence), or return
 a string, or an iterator of strings, directly or from a coroutine. Streamed text is spoken a
 sentence at a time as it arrives. A plain `def` (not `async def`) and a plain iterator are run
@@ -70,8 +73,13 @@ class BrainLLM(LLMRuntime):
     """Wraps an agent function so the engine can use it where an LLM runtime goes."""
 
     def __init__(self, brain: Brain, *, name: Optional[str] = None, max_concurrency: int = 64):
+        from fusion_runtime_core.langgraph_brain import LangGraphBrain, is_langgraph
+
+        if is_langgraph(brain):  # a compiled LangGraph graph: run it (LangGraphBrain(graph, ...) for options)
+            brain = LangGraphBrain(brain)
         if not callable(brain):
-            raise TypeError("BrainLLM needs a function: async def brain(messages) -> text or async iterator of text")
+            raise TypeError("BrainLLM needs a function (async def brain(messages) -> text or async iterator of "
+                            f"text) or a compiled LangGraph graph, not {type(brain).__name__}")
         label = name or getattr(brain, "__qualname__", None) or type(brain).__name__
         super().__init__(ModelSpec(stage="llm", runtime="brain", model=label))
         self.brain = brain
@@ -105,7 +113,8 @@ class BrainLLM(LLMRuntime):
         if request.tools:
             raise InvalidRequest("a BrainLLM brings its own tools: pass none to the engine")
         request.cancel.raise_if_cancelled()
-        args: list = [list(request.messages)]
+        # An empty system prompt (an agent with no instructions of its own here) isn't passed on
+        args: list = [[m for m in request.messages if m.role != "system" or m.content]]
         kwargs: dict = {}
         if self._turn_argument:
             turn = BrainTurn(request.session_id, request.turn_id, request.replaces_turn)

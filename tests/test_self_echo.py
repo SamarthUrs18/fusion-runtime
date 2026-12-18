@@ -44,6 +44,7 @@ async def hold_then_grow_silence(turn_state: TurnState, hold_ms: float = 0.0):
     forward silence growing continuously, so confident-complete text fires
     quickly and deterministically without depending on real timing."""
     turn_state.vad_active = True
+    turn_state.speech_ms = 1000.0  # a sentence's worth, so it isn't too short to answer
     loop = asyncio.get_event_loop()
     start = loop.time()
     while True:

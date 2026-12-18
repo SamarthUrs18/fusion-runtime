@@ -136,7 +136,12 @@ async def startup():
         python=platform.python_version(), platform=f"{platform.system()} {platform.machine()}",
         log_format=os.getenv("FUSION_LOG_FORMAT", "pretty"), log_content=telemetry.log_content,
     )
-    orchestrator = PipelineOrchestrator(config)
+    given = {}  # what the agent brings as objects, not settings
+    if agent is not None and agent.brain is not None:
+        given["llm"] = agent.brain_runtime()  # Agent(brain=...): it answers, not a model
+    if agent is not None and agent.wait_rules() is not None:
+        given["wait_rules"] = agent.wait_rules()  # Turns(wait_rules=[...])
+    orchestrator = PipelineOrchestrator(config, **given)
     await orchestrator.initialize()
     if agent is not None and agent.tools:
         orchestrator.check_tools(agent.tools)  # an LLM that can't call them fails now, not mid-call
@@ -208,7 +213,7 @@ class Turn(BaseModel):
 
     user: str
     agent: str
-    outcome: str  # completed | interrupted | echo_discarded
+    outcome: str  # completed | interrupted | echo_discarded | no_words | too_short
     metrics: dict  # the same numbers as the per-turn telemetry summary (TTFA, stt, llm, tts, ...)
 
 
@@ -498,6 +503,8 @@ def _llm_label(pipeline) -> str:
         from fusion_runtime.llm_server import SERVED_BY
 
         return SERVED_BY.get(served_by, served_by)  # "sglang", as in llm_server.engine, not "SGLang"
+    if pipeline.config.llm.runtime == "brain":
+        return "brain"  # the agent's own (Agent(brain=...)): no model of fusion's
     return pipeline.config.llm.provider.value
 
 
@@ -550,7 +557,7 @@ async def voice_chat(request: VoiceChatRequest, principal: Principal = Depends(r
         try:
             pipeline = orchestrator.run_pipeline(
                 audio_chunks(),
-                request.system_prompt or (agent.prompt if agent is not None else DEFAULT_PROMPT),
+                request.system_prompt or (agent.instructions if agent is not None else DEFAULT_PROMPT),
                 on_event=collect,
                 trace=trace,
                 tools=agent.tools if agent is not None else (),
@@ -976,7 +983,7 @@ async def _voice_session(link: Link, principal: Principal) -> None:
             async def send_audio():
                 pipeline = orchestrator.run_pipeline(
                     audio_stream(),
-                    agent.prompt if agent is not None else DEFAULT_PROMPT,
+                    agent.instructions if agent is not None else DEFAULT_PROMPT,
                     on_event=link.event,
                     barge_in=barge_in,
                     trace=trace,

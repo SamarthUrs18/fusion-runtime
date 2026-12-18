@@ -268,10 +268,11 @@ async def test_a_reply_cut_off_while_it_plays_is_remembered_as_far_as_it_was_hea
     """7 Dec 2026: the caller heard "Our return policy is simple." and cut in; the model was told
     it had said the whole answer. Now the history, the final event and the "interrupted" event
     all hold what was heard, and the reply gets one final event, not two."""
-    asked, events = [], []
+    asked, events, cut_off = [], [], []
 
     async def brain(messages):
         asked.append([(m.role, m.content) for m in messages[1:]])
+        cut_off.append([m.cut_off for m in messages if m.role == "assistant"])
         if len(asked) == 1:
             yield "First sentence of the answer, which is long enough to take a while. "
             yield "Second sentence of the answer, which is also long enough to take a while. "
@@ -294,6 +295,7 @@ async def test_a_reply_cut_off_while_it_plays_is_remembered_as_far_as_it_was_hea
     remembered = dict(asked[1])["assistant"]
     assert remembered == interrupted["heard"] and interrupted["turn_id"] == "t1"
     assert remembered.startswith("First sentence") and "Fourth" not in remembered
+    assert cut_off[1] == [True], "a brain is told the reply it remembers was cut off"
     first_turn = events[:next(i for i, e in enumerate(events) if e["type"] == "transcript" and e.get("is_final")
                               and i > events.index(interrupted))]
     finals = [e for e in first_turn if e["type"] == "response" and e.get("is_final")]

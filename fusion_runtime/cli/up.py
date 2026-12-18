@@ -311,6 +311,8 @@ def up(
         turns = profile.turn_detection
         if launch is not None:
             llm_where = {"llm_server": launch.engine.display, "llm_url": launch.base_url, "llm_started_here": True}
+        elif llm.runtime == "brain":
+            llm_where = {"llm_brain": True}
         elif llm.api_base or llm.provider.value == "openai":
             llm_where = {"llm_url": llm.api_base or "https://api.openai.com/v1"}
         else:
@@ -333,6 +335,8 @@ def up(
                        f"at {launch.base_url} and stops on exit")
             for note in launch.notes:
                 typer.echo(f"  ({note})")
+        elif llm.runtime == "brain":
+            typer.echo(f"Brain: {llm.model}, the agent's own (it picks its model, tools and memory)")
         elif llm.api_base or llm.provider.value == "openai":
             typer.echo(f"LLM: {llm.model} at {llm.api_base or 'https://api.openai.com/v1'}"
                        + (f" (key from ${llm.api_key_env})" if llm.api_key_env else ""))
@@ -496,6 +500,8 @@ def _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state,
         agent += " · greets callers"
     if launch is not None:
         model = f"{launch.model_name} on {launch.engine.display} · starting it now"
+    elif llm.runtime == "brain":
+        model = f"{llm.model} · the agent's own brain"
     elif llm.api_base or llm.provider.value == "openai":
         model = f"{llm.model} at {llm.api_base or 'https://api.openai.com/v1'}"
     else:
@@ -504,7 +510,7 @@ def _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state,
     turns = profile.turn_detection
     rows = [
         ("agent", agent),
-        ("llm", model),
+        ("brain" if llm.runtime == "brain" else "llm", model),
         ("speech", f"{_model_name('stt', profile.stt)} · {_model_name('tts', profile.tts)} · {device}"),
         ("turns", (f"{turns.runtime} detector · " if turns.runtime else "")
                   + f"answers after {turns.min_silence_ms} ms of silence · "

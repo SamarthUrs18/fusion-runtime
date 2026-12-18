@@ -77,3 +77,19 @@ def test_the_agent_file_sets_it():
     assert Agent(prompt="hi").config({}).vad.pre_roll_ms == 256
     with pytest.raises(AgentError):
         VAD(pre_roll_ms=-5)
+
+
+async def test_the_turn_counts_only_frames_sure_to_be_speech():
+    """VAD min_speech_ms is measured on this: a turn shorter than it isn't answered. Pre-roll
+    frames are sent to the recogniser but aren't speech, so they don't count."""
+    from fusion_runtime.vad import TurnState
+
+    orch = orchestrator(256, ONSET)
+    turn_state = TurnState()
+
+    async def audio():
+        for n in range(len(ONSET)):
+            yield frame(n)
+
+    [f async for f in orch._apply_vad(audio(), turn_state)]
+    assert turn_state.speech_ms == 5 * 32

@@ -26,6 +26,7 @@ from fusion_runtime_core.contract import (
     TTSRuntime,
     TurnDetector,
     TurnRequest,
+    WaitRule,
 )
 from fusion_runtime_core.engine.barge_in import BargeInState
 from fusion_runtime_core.engine.conversation import Conversation
@@ -35,6 +36,7 @@ from fusion_runtime_core.engine.text import END_OF_REPLY, REPLY_CUT_OFF, speakab
 from fusion_runtime_core.telemetry import SessionTrace, describe_error, tag_stage, telemetry
 from fusion_runtime_core.telemetry.errors import STAGE_ATTR
 from fusion_runtime_core.tools import Tool, ToolResult
+from fusion_runtime_core.turns.numbers import default_wait_rules
 from fusion_runtime_core.vad import TurnState, VADBase
 from fusion_runtime_core.vad.silero import SileroVAD
 
@@ -63,7 +65,8 @@ class VoiceEngine:
     """
 
     def __init__(self, config=None, *, stt: Optional[STTRuntime] = None, llm: Optional[LLMRuntime] = None,
-                 tts: Optional[TTSRuntime] = None, turn_detector: Optional[TurnDetector] = None):
+                 tts: Optional[TTSRuntime] = None, turn_detector: Optional[TurnDetector] = None,
+                 wait_rules: Optional[Sequence[WaitRule]] = None):
         self.config = config if config is not None else EngineSettings()
         # Model runtimes, shared by every conversation. Loaded by initialize().
         self.stt: Optional[STTRuntime] = stt
@@ -72,6 +75,9 @@ class VoiceEngine:
         self.ready = False
         self.vad: VADBase = SileroVAD(self.config.vad)
         self.turn_detector: Optional[TurnDetector] = turn_detector  # None: silence only, set up by initialize()
+        # Rules for longer waits (and acknowledgements) after some words, numbers read out in pieces
+        # by default (see fusion_runtime_core.contract.turn.WaitRule). None: the defaults; [] none.
+        self.wait_rules: Optional[List[WaitRule]] = list(wait_rules) if wait_rules is not None else None
         # What each stage's model resolved to, when something resolved them (fusion-runtime does)
         self.resolved_models: dict = {}
 
@@ -383,6 +389,17 @@ class VoiceEngine:
             return False
         return (match.size / len(cand_words)) >= config.echo_containment_ratio
 
+    @staticmethod
+    def _audio_clock(trace: Optional[SessionTrace], sample_index: int) -> Optional[float]:
+        """When the audio at `sample_index` arrived (time.monotonic), if audio arrives in real time.
+
+        Measures what the caller did, unlike the time a stage got round to checking the audio,
+        which lags behind whenever speech recognition is busy. None for audio sent faster than
+        it plays (a file, a test), where arrival times say nothing about the speaker."""
+        if trace is None or not trace.realtime_audio:
+            return None
+        return trace.arrival_time(sample_index)
+
     async def _vad_probabilities(self, model, frames: List[bytes], sample_rate: int) -> List[float]:
         """Speech probability per 32 ms frame, computed off the event loop.
 
@@ -507,6 +524,7 @@ class VoiceEngine:
 
         buffer = bytearray()
         speech_run_ms = 0.0
+        run_start_sample = 0
         samples_seen = 0
         async for chunk in audio_stream:
             buffer.extend(chunk)
@@ -528,19 +546,22 @@ class VoiceEngine:
                 if arrived is not None and barge_in.speaking_since is not None and arrived < barge_in.speaking_since:
                     speech_run_ms = 0.0  # backlog from before the bot spoke: the user's own turn, not an interruption
                     continue
-                watched.append(frame)
+                watched.append((frame, frame_start_sample))
             if not watched:
                 continue
-            probs = await self._vad_probabilities(model, watched, sample_rate)
+            probs = await self._vad_probabilities(model, [frame for frame, _ in watched], sample_rate)
 
-            for prob in probs:
+            for prob, (_, frame_start_sample) in zip(probs, watched, strict=True):
                 if not barge_in.can_interrupt:
                     break  # fired (or the reply ended) while these frames were being checked
 
                 if prob >= threshold:
+                    if speech_run_ms == 0.0:
+                        run_start_sample = frame_start_sample
                     speech_run_ms += frame_ms
                     if speech_run_ms >= min_speech_ms:
-                        barge_in.fire()  # also stops re-firing until the next reply starts
+                        # also stops re-firing until the next reply starts
+                        barge_in.fire(speech_started_at=self._audio_clock(trace, run_start_sample))
                         if trace is not None:
                             turn = trace.responding
                             if turn is not None:
@@ -758,6 +779,8 @@ class VoiceEngine:
                     if prob >= threshold:
                         turn_state.silence_ms = 0.0
                         turn_state.heard_speech = True
+                        turn_state.speech_ms += frame_ms
+                        turn_state.speech_ended_at = self._audio_clock(trace, samples_seen)
                     else:
                         turn_state.silence_ms += frame_ms
 
@@ -829,6 +852,7 @@ class VoiceEngine:
         last_bot_text = ""
         pending_transcript = ""
         turn_ready = asyncio.Event()
+        acknowledge_ready = asyncio.Event()  # a wait rule's acknowledgement is ready to be said
         turn_config = self.config.turn_detection
         detector = self.__dict__.get("turn_detector")
         detector_name = self._turn_detector_name()
@@ -840,6 +864,7 @@ class VoiceEngine:
         last_stt_activity = time.monotonic()
         last_turn_started: Optional[float] = None
         last_turn_id: Optional[str] = None  # the turn the latest reply was for
+        last_turn_speech_end: Optional[float] = None  # when the caller stopped speaking in that turn
         failed_turns = 0  # in a row: one failed turn doesn't end the conversation, a run of them does
         # The last reply recorded whole, with its audio record: if the user cuts in while it's still
         # playing, the history keeps only what they heard of it (revised when the next turn starts)
@@ -914,18 +939,63 @@ class VoiceEngine:
                                    error=describe_error(e, "turn"), detector=detector_name,
                                    impact=f"turns end after the default {turn_config.min_silence_ms} ms pause")
 
+        rules = self.__dict__.get("wait_rules")
+        if rules is None:
+            rules = default_wait_rules(turn_config)
+        rule_answer = {"key": None, "answer": None}
+        failed_rules: set = set()
+        # This turn's acknowledgements: the words they were for, the one waiting to be said, whether
+        # one is being said, and when the last one finished playing (time.monotonic)
+        ack = {"for": "", "pending": None, "speaking": False, "ended_at": None}
+
+        def rule_wait(text: str):
+            """(Wait, rule name) from the wait rules for these words, or None. The longest wait wins."""
+            key = (text, ack["for"])
+            if rule_answer["key"] == key:
+                return rule_answer["answer"]
+            best = None
+            for rule in rules:
+                name = getattr(rule, "name", None) or type(rule).__name__
+                try:
+                    answer = rule.wait(text, acknowledged=ack["for"], language=turn_language())
+                    if answer is not None and (not isinstance(answer.ms, (int, float)) or answer.ms < 0):
+                        raise ValueError(f"wait rule {name!r} answered a wait of {answer.ms!r} ms")
+                except Exception as e:
+                    if name not in failed_rules:  # once per call: the other waits keep working
+                        failed_rules.add(name)
+                        telemetry.emit("turn.wait_rule_failed", level="warning", stage="turn", rule=name,
+                                       error=describe_error(e, "turn"),
+                                       impact="this rule is skipped; the usual wait applies")
+                    continue
+                if answer is not None and (best is None or answer.ms > best[0].ms):
+                    best = (answer, name)
+            rule_answer.update(key=key, answer=best)
+            return best
+
         def wait_ms(text: str):
-            """How much silence ends the turn, given the detector's latest answer for this text."""
+            """How much silence ends the turn: (ms, the detector's probability, the wait rule's answer
+            and name). A turn detector's answer comes first; then the wait rules; then the default."""
             p = prediction["p"] if ask_detector and prediction["key"] is not None and prediction["key"][0] == text else None
             if p is None:
-                return turn_config.min_silence_ms, None
+                ruled = rule_wait(text) if rules else None
+                if ruled is not None:
+                    return ruled[0].ms, None, ruled[0], ruled[1]
+                return turn_config.min_silence_ms, None, None, None
             if p >= turn_config.likely_threshold:
-                return turn_config.min_confident_silence_ms, p
+                return turn_config.min_confident_silence_ms, p, None, None
             if p < turn_config.unlikely_threshold:
-                return turn_config.max_silence_ms, p
-            return turn_config.min_silence_ms, p
+                return turn_config.max_silence_ms, p, None, None
+            return turn_config.min_silence_ms, p, None, None
 
-        def record_turn_end(reason: str, threshold_ms: float, text: str, p=None, **measured) -> None:
+        def caller_pause_ms(measured_ms: float) -> float:
+            """A pause, counted from when the last acknowledgement finished playing, if that's later."""
+            if ack["speaking"] or ack["pending"] is not None:
+                return 0.0  # the caller is listening to it
+            if ack["ended_at"] is not None:
+                return min(measured_ms, max(0.0, (time.monotonic() - ack["ended_at"]) * 1000))
+            return measured_ms
+
+        def record_turn_end(reason: str, threshold_ms: float, text: str, p=None, rule=None, **measured) -> None:
             if trace is None:
                 return
             turn = trace.listening_turn()
@@ -939,7 +1009,7 @@ class VoiceEngine:
                 "turn.end_detected", turn=turn, stage="turn", reason=reason, detector=detector_name,
                 end_of_turn_probability=round(p, 3) if p is not None else None,
                 prediction_ms=round(prediction["ms"], 1) if p is not None and prediction["ms"] is not None else None,
-                threshold_ms=threshold_ms,
+                threshold_ms=threshold_ms, wait_rule=rule,
                 wait_ms=turn.between_ms("speech_end", "turn_end_detected") if trace.realtime_audio else None,
                 speech_ms=turn.between_ms("speech_start", "speech_end"),
                 **{k: round(v) for k, v in measured.items()},
@@ -1006,14 +1076,22 @@ class VoiceEngine:
                         if stale and (predict_task is None or predict_task.done()):
                             predict_task = asyncio.create_task(predict(text, key))
 
-                    threshold, p = wait_ms(text)
+                    threshold, p, ruled, rule_name = wait_ms(text)
                     vad_ok = turn_state is not None and turn_state.vad_active
-                    if vad_ok and turn_state.silence_ms >= threshold:
+                    if (vad_ok and ruled is not None and ruled.acknowledge and ack["for"] != text
+                            and ack["pending"] is None and not ack["speaking"]
+                            and caller_pause_ms(turn_state.silence_ms) >= ruled.acknowledge_after_ms):
+                        # Said while the turn stays open ("Mm-hm.", or the digits read back)
+                        ack.update(pending=(ruled.acknowledge, rule_name), **{"for": text})
+                        acknowledge_ready.set()
+                        continue
+                    if vad_ok and caller_pause_ms(turn_state.silence_ms) >= threshold:
                         await last_words_transcribed()
-                        if turn_state.silence_ms < threshold:
+                        if caller_pause_ms(turn_state.silence_ms) < threshold:
                             continue  # they started talking again while the last words were transcribed
                         text = pending_transcript.strip()
-                        record_turn_end("silence", threshold, text, p, silence_ms=turn_state.silence_ms)
+                        record_turn_end("silence", threshold, text, p, rule_name,
+                                        silence_ms=caller_pause_ms(turn_state.silence_ms))
                         turn_ready.set()
                         continue
 
@@ -1027,12 +1105,12 @@ class VoiceEngine:
                     # only acts as a distant safety net (extra grace period on
                     # top of the normal threshold), since VAD is the fast,
                     # accurate signal in that case.
-                    idle_ms = (time.monotonic() - last_stt_activity) * 1000
+                    idle_ms = caller_pause_ms((time.monotonic() - last_stt_activity) * 1000)
                     idle_ceiling = threshold if not vad_ok else threshold + 1500
                     if idle_ms >= idle_ceiling:
                         await last_words_transcribed()
                         record_turn_end("no_new_words" if vad_ok else "no_vad_idle", threshold,
-                                        pending_transcript.strip(), p, idle_ms=idle_ms)
+                                        pending_transcript.strip(), p, rule_name, idle_ms=idle_ms)
                         turn_ready.set()
             finally:
                 for task in (predict_task, finalize_task):
@@ -1043,9 +1121,12 @@ class VoiceEngine:
             """This turn's words are taken: anything heard from now on belongs to the next turn."""
             nonlocal pending_audio_bytes
             pending_audio_bytes = 0
+            ack.update(pending=None, ended_at=None, **{"for": ""})
+            acknowledge_ready.clear()
             if turn_state is not None:
                 turn_state.speech_audio.clear()
                 turn_state.heard_speech = False
+                turn_state.speech_ms = 0.0
                 if turn_state.start_next_turn is not None:
                     turn_state.start_next_turn()
 
@@ -1067,19 +1148,30 @@ class VoiceEngine:
         def resume_previous_turn() -> Optional[str]:
             """If the user cut off the last reply right after their turn ended, they weren't done:
             fold that turn into this one instead of answering it separately. Returns the turn id
-            it replaces: the brain was already asked about it, and may have acted on it."""
+            it replaces: the brain was already asked about it, and may have acted on it.
+
+            "Right after" is the caller's own pause: from when they stopped speaking to when they
+            started again, both on the audio's arrival clock. It used to be measured from when the
+            agent started on the reply to when the cut-in counted, which adds the wait before
+            answering, the speech it takes to count as a cut-in and any lag in checking it: on
+            13 Dec a 0.75 s pause in "one zero ... four three" measured 1.5 s, and the order number
+            was answered in two halves. That measure is still used when the audio clock is unknown."""
             window_s = turn_config.resume_window_ms / 1000
             fired_at = getattr(barge_in, "fired_at", None)
-            if not window_s or last_turn_started is None or fired_at is None:
+            if not window_s or last_turn_started is None or fired_at is None or fired_at < last_turn_started:
                 return None
             gap_s = fired_at - last_turn_started
-            if not 0 <= gap_s <= window_s:
+            started_again = getattr(barge_in, "speech_started_at", None)
+            pause_s = (max(0.0, started_again - last_turn_speech_end)
+                       if started_again is not None and last_turn_speech_end is not None else None)
+            if (pause_s if pause_s is not None else gap_s) > window_s:
                 return None
             retracted = conversation.retract_turn(last_stored_turn)
             if retracted is None and not conversation.has_carried_text:
                 return None
             if trace is not None:
                 trace.event("turn.resumed", turn=trace.listening_turn(), stage="turn", gap_ms=round(gap_s * 1000),
+                            pause_ms=round(pause_s * 1000) if pause_s is not None else None,
                             window_ms=turn_config.resume_window_ms,
                             hint="the user kept talking right after a pause, so both parts are answered as one turn")
             if emit:
@@ -1107,9 +1199,11 @@ class VoiceEngine:
 
         async def process_turn(transcript: str) -> AsyncIterator[str]:
             nonlocal first_token, response_buffer, last_bot_text, last_turn_started, last_turn_id, recorded_reply
-            nonlocal round_text_now, last_stored_turn
+            nonlocal round_text_now, last_stored_turn, last_turn_speech_end
             revise_cut_off_reply()
             replaces = resume_previous_turn()
+            # When the caller stopped speaking this turn: the next turn's pause is measured from it
+            last_turn_speech_end = turn_state.speech_ended_at if turn_state is not None else None
             last_stored_turn = None
             if replaces is None and conversation.has_carried_text:
                 # The last turn was cut off before the brain said anything (it was thinking), so
@@ -1144,7 +1238,11 @@ class VoiceEngine:
             llm_config = getattr(self.config, "llm", None)
             resolved = self.__dict__.get("resolved_models", {}).get("llm")
             llm_labels = {
-                "runtime": resolved.spec.runtime if resolved else getattr(getattr(llm_config, "provider", None), "value", None),
+                # Resolved by fusion-runtime, else what the runtime itself says it is (a BrainLLM is
+                # "brain"), else the config's provider
+                "runtime": resolved.spec.runtime if resolved else (
+                    getattr(getattr(self.llm, "spec", None), "runtime", None)
+                    or getattr(getattr(llm_config, "provider", None), "value", None)),
                 "model": _model_label(resolved) if resolved else getattr(llm_config, "model", None),
             }
             if turn is not None:
@@ -1442,12 +1540,72 @@ class VoiceEngine:
             if barge_in is not None:
                 barge_in.mark_idle()
 
+        min_speech_ms = getattr(getattr(self.config, "vad", None), "min_speech_ms", 0) or 0
+
+        def too_short(candidate: str) -> bool:
+            """Drop the turn if the voice detector heard too little speech for it to be words."""
+            if not min_speech_ms or turn_state is None or not turn_state.vad_active:
+                return False  # without the detector there's no measure, so every turn counts
+            speech_ms = turn_state.speech_ms
+            if speech_ms >= min_speech_ms:
+                return False
+            if trace is not None:
+                short_turn = trace.listening_turn()
+                trace.event("turn.too_short", turn=short_turn, stage="turn", speech_ms=round(speech_ms),
+                            needed_ms=min_speech_ms,
+                            hint="too little speech to be words (a click, a cough, the line connecting), "
+                                 "so it wasn't answered; VAD(min_speech_ms=...) sets the bar",
+                            **telemetry.content(candidate))
+                trace.end_turn(short_turn, "too_short")
+            if stt_reset is not None:
+                stt_reset.set()
+            start_next_turn()
+            return True
+
+        async def speak_acknowledgement() -> AsyncIterator[str]:
+            """A wait rule's acknowledgement, said while the turn stays open: not a reply, so the brain
+            isn't asked and it isn't kept in the conversation."""
+            pending = ack["pending"]
+            if pending is None:
+                return
+            text, rule_name = pending
+            ack.update(pending=None, speaking=True)
+            try:
+                revise_cut_off_reply()  # settle what was heard of the last reply before recording this
+                if barge_in is not None:
+                    barge_in.mark_acknowledging()
+                if trace is not None:
+                    trace.event("turn.acknowledged", turn=trace.listening_turn(), stage="turn", rule=rule_name,
+                                hint="said while the caller's turn stays open; the reply waits for the rest",
+                                **telemetry.content(text, "reply"))
+                if emit:
+                    emit({"type": "response", "text": text, "is_final": True, "acknowledgement": True})
+                yield text
+                yield END_OF_REPLY
+            finally:
+                # The caller's time to carry on starts when it has played, not when it was sent
+                ended = time.monotonic()
+                if barge_in is not None and barge_in.audio_tracked:
+                    spoken = barge_in.reply
+                    start = spoken.playback_started_at or spoken.first_audio_at
+                    if start is not None:
+                        ended = max(ended, start + sum(sentence.audio_s for sentence in spoken.sentences))
+                ack.update(speaking=False, ended_at=ended)
+
         async def maybe_process_turn(candidate: str) -> AsyncIterator[str]:
             """Guards process_turn with the self-echo check. A candidate
             that's really just the bot's own last utterance bleeding back
             through the mic (see _looks_like_self_echo) never reaches the
             LLM at all — it's discarded here, before it can turn into a
-            reply to itself."""
+            reply to itself.
+
+            A turn with less speech in it than VAD min_speech_ms isn't answered either: a sound
+            that short is a click, a cough or the line connecting, and Whisper still writes words
+            for it. On the 15 Dec phone calls a 160 ms sound as the call connected came out as
+            "Thank you." and was answered right after the greeting. Short real words measure
+            380-600 ms (a caller's "Okay" was 480 ms), so the 250 ms default sits between."""
+            if too_short(candidate):
+                return
             if self._looks_like_self_echo(candidate, last_bot_text, self.config.turn_detection):
                 if trace is not None:
                     echo_turn = trace.listening_turn()
@@ -1489,6 +1647,7 @@ class VoiceEngine:
         accumulate_task = asyncio.create_task(accumulate_stt())
         watcher_task = asyncio.create_task(watch_for_turn_end())
         ready_wait: Optional[asyncio.Task] = None
+        acknowledge_wait: Optional[asyncio.Task] = None
         try:
             if greeting and greeting.strip():
                 async with contextlib.aclosing(speak_greeting(greeting.strip())) as tokens:
@@ -1496,10 +1655,24 @@ class VoiceEngine:
                         yield token
             while True:
                 ready_wait = asyncio.create_task(turn_ready.wait())
+                acknowledge_wait = asyncio.create_task(acknowledge_ready.wait())
                 done, _ = await asyncio.wait(
-                    {ready_wait, accumulate_task},
+                    {ready_wait, accumulate_task, acknowledge_wait},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
+                acknowledge_wait.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await acknowledge_wait
+
+                if acknowledge_wait in done and ready_wait not in done and not accumulate_task.done():
+                    acknowledge_ready.clear()
+                    ready_wait.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await ready_wait
+                    async with contextlib.aclosing(speak_acknowledgement()) as tokens:
+                        async for token in tokens:
+                            yield token
+                    continue
 
                 if ready_wait in done:
                     turn_ready.clear()
@@ -1532,15 +1705,17 @@ class VoiceEngine:
             # A caller who hangs up stops this while it waits for the next turn: left pending,
             # that wait was collected later and printed "Task was destroyed but it is pending!"
             # in the middle of the next call (pod, 2 and 3 Nov)
-            if ready_wait is not None:
-                ready_wait.cancel()
+            for waiting in (ready_wait, acknowledge_wait):
+                if waiting is not None:
+                    waiting.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await accumulate_task
             with contextlib.suppress(asyncio.CancelledError):
                 await watcher_task
-            if ready_wait is not None:
-                with contextlib.suppress(asyncio.CancelledError):
-                    await ready_wait
+            for waiting in (ready_wait, acknowledge_wait):
+                if waiting is not None:
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await waiting
 
     def check_tools(self, tools: Sequence[Tool]) -> None:
         """Refuse tools the loaded LLM can't call, at startup rather than on the first call."""

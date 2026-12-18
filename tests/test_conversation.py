@@ -52,6 +52,28 @@ def test_interrupted_reply_is_kept_as_far_as_it_got():
     conversation = Conversation("sys")
     conversation.add_turn("tell me the hours", "We open at nine and", interrupted=True)
     assert conversation.history[-1].content == "We open at nine and"
+    assert conversation.history[-1].cut_off
+
+
+def test_only_a_reply_the_user_talked_over_is_marked_cut_off():
+    conversation = Conversation("sys")
+    finished = conversation.add_turn("hi", "Hello, how can I help?")
+    assert not finished[-1].cut_off
+    conversation.revise_reply(finished, "Hello,")  # talked over while it still played
+    assert conversation.history[-1].content == "Hello," and conversation.history[-1].cut_off
+    assert all(not m.cut_off for m in conversation.history if m.role == "user")
+
+
+def test_the_cut_off_mark_never_reaches_a_model():
+    """Small models copied a marker in the text word for word (13 Dec 2026), so the flag rides on
+    the message and the request a model gets has the heard words only."""
+    from fusion_runtime.contract import Message
+    from fusion_runtime.runtimes.llama_cpp.llm import _to_openai
+    from fusion_runtime.runtimes.openai_http.llm import _message
+
+    cut = Message(role="assistant", content="We open at nine and", cut_off=True)
+    for sent in (_message(cut), _to_openai(cut)):
+        assert sent == {"role": "assistant", "content": "We open at nine and"}
 
 
 def test_interruption_before_any_reply_carries_the_words_into_the_next_message():

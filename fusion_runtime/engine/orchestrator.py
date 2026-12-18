@@ -36,8 +36,11 @@ class PipelineOrchestrator(VoiceEngine):
     PipelineConfig names.
     """
 
-    def __init__(self, config: PipelineConfig):
-        super().__init__(config)
+    def __init__(self, config: PipelineConfig, *, llm=None, wait_rules=None):
+        """`llm`: a runtime to use as it is instead of resolving the config's LLM (an agent's
+        brain, as a BrainLLM). `wait_rules`: an agent's Turns(wait_rules=...), None for the defaults."""
+        super().__init__(config, llm=llm, wait_rules=wait_rules)
+        self._given = {"llm"} if llm is not None else set()
         self.vad = create_vad(config.vad)
         # Batching
         self._batch_queue: asyncio.Queue = asyncio.Queue()
@@ -45,6 +48,9 @@ class PipelineOrchestrator(VoiceEngine):
 
     async def _load_runtime(self, stage: str):
         """Resolve a stage's model to a runtime, then load and warm it."""
+        if stage in self.__dict__.get("_given", ()):
+            await super()._load_runtime(stage)  # handed in ready-made: load it as it is
+            return
         from fusion_runtime.registry import create_runtime
         from fusion_runtime.resolver import resolve_stage_config
 
