@@ -33,5 +33,7 @@ file, and downloads the other models at run time:
 It also installs libraries from PyPI; those and the downloaded models carry their
 own licences, which the `frun models list` output and the dependency metadata
 state. The models used by default are permissively licensed (Whisper MIT, Silero
-VAD MIT, Qwen2.5 Apache-2.0, Kokoro Apache-2.0), but a model you point it at
-yourself may not be — check before you ship one.
+VAD MIT, Qwen2.5 Apache-2.0, Kokoro Apache-2.0). The Kokoro voice also installs
+phonemizer and espeak-ng, which are GPL-3.0: their terms apply to software you
+distribute with them in it. A model you point it at
+yourself has its own licence: check before you ship one.
