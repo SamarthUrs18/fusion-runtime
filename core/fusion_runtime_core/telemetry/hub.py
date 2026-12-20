@@ -159,7 +159,10 @@ class Telemetry:
         **attrs: Any,
     ) -> Event:
         if not self._configured:
-            self.configure()  # library use without explicit setup: readable console at info
+            try:  # an app using the library: what the environment says, else a readable console at info
+                self.configure_from_env()
+            except ValueError:  # a typo in a log setting mustn't end a conversation
+                self.configure()
         event = Event(
             name=name,
             level=level,

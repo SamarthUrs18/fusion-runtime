@@ -203,6 +203,10 @@ know it's still playing: report it with `barge_in.set_playing(True / False)`. On
 engine keeps listening: the user can just ask again. After `TurnSettings.max_failed_turns` (3)
 failures in a row, run_pipeline raises the last one.
 
+**Logs** go to stderr, one line per event, without what was said. `FUSION_LOG_FORMAT=off` turns them off
+(`json` is for a log collector), `FUSION_LOG_LEVEL=warning` keeps only problems, and
+`FUSION_LOG_CONTENT=1` adds the words. Set them before the first conversation.
+
 **Your agent's own state.** A brain can take a second argument, `turn`:
 
 ```python
