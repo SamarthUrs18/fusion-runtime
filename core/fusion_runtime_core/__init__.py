@@ -40,6 +40,9 @@ _EXPORTS = {
     "VADSettings": "fusion_runtime_core.config",
     "tool": "fusion_runtime_core.tools",
     "Tool": "fusion_runtime_core.tools",
+    "hang_up": "fusion_runtime_core.tools",
+    "Call": "fusion_runtime_core.call",
+    "current_call": "fusion_runtime_core.call",
 }
 __all__ = list(_EXPORTS)
 

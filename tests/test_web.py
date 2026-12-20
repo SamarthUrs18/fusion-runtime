@@ -85,6 +85,17 @@ def test_missing_files_say_it_is_a_packaging_problem(monkeypatch, tmp_path):
         web.console_html()
 
 
+def test_a_page_is_told_when_the_agent_ended_the_conversation():
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node isn't installed, so the browser client can't be run here")
+    output = subprocess.run([node, str(ROOT / "tests/js/ended_check.js"), str(web.CLIENT_FILE)],
+                            capture_output=True, text=True, timeout=60, check=True)
+    by_the_agent, by_the_network = json.loads(output.stdout)
+    assert by_the_agent == ["ended", "closed: the agent ended the conversation"]
+    assert by_the_network == ["closed: code 1000"]
+
+
 # ---- the audio thread, run outside a browser (needs node; skipped where it isn't) ----
 
 def _capture(hardware_rate: int, target_rate: int = 16000) -> dict:

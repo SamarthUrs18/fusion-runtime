@@ -33,7 +33,10 @@ An agent that keeps its own state can also take a second argument, `turn` (a Bra
 gets its own. `turn.turn_id` names this turn within it. `turn.replaces` is set when the user
 paused, the agent was asked, and they carried on talking: that earlier turn is withdrawn, and
 `messages[-1]` now holds both parts of what they said. Anything the agent did or remembered for
-the `replaces` turn should be undone or ignored, or it acts twice.
+the `replaces` turn should be undone or ignored, or it acts twice. `turn.call` is the conversation
+itself: `turn.call.caller` is who is calling, and `turn.call.end()` hangs up once this reply has been
+heard (see fusion_runtime_core.call). Code deeper in the agent, a LangGraph tool for example, gets it
+from `current_call()`.
 
 When the user interrupts, the engine stops asking for text and the generator is closed at once,
 even in the middle of a long wait, so an agent written as `async for ... yield` stops there too
@@ -41,11 +44,13 @@ even in the middle of a long wait, so an agent written as `async for ... yield` 
 only hears the words.
 """
 import asyncio
+import contextvars
 import inspect
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, AsyncIterator, Callable, Optional
 
+from fusion_runtime_core.call import Call, _running_for
 from fusion_runtime_core.contract import (
     Capabilities,
     InvalidRequest,
@@ -67,6 +72,7 @@ class BrainTurn:
     session_id: Optional[str]  # the conversation: one run_pipeline call
     turn_id: Optional[str]  # this turn, unique within the conversation
     replaces: Optional[str] = None  # a withdrawn turn whose words are now part of this one
+    call: Optional[Call] = None  # who is calling, and call.end()
 
 
 class BrainLLM(LLMRuntime):
@@ -117,25 +123,30 @@ class BrainLLM(LLMRuntime):
         args: list = [[m for m in request.messages if m.role != "system" or m.content]]
         kwargs: dict = {}
         if self._turn_argument:
-            turn = BrainTurn(request.session_id, request.turn_id, request.replaces_turn)
+            turn = BrainTurn(request.session_id, request.turn_id, request.replaces_turn, request.call)
             if self._turn_argument == "positional":
                 args.append(turn)
             else:
                 kwargs["turn"] = turn
-        if self._runs_on_loop:
-            result = self.brain(*args, **kwargs)
-        else:  # a plain function may block (a model call, a lookup): never on the event loop
-            result = await asyncio.get_running_loop().run_in_executor(
-                self._threads(), lambda: self.brain(*args, **kwargs))
-        pieces = _as_async_pieces(result, self._threads)
-        try:
-            async for piece in pieces:
-                request.cancel.raise_if_cancelled()
-                if piece:
-                    yield LLMChunk(text=str(piece))
-        finally:
-            await pieces.aclose()  # the user cut in, or the reply is done: stop the agent too
+        with _running_for(request.call):  # current_call(), for everything the agent runs
+            if self._runs_on_loop:
+                result = self.brain(*args, **kwargs)
+            else:  # a plain function may block (a model call, a lookup): never on the event loop
+                result = await _in_thread(self._threads(), lambda: self.brain(*args, **kwargs))
+            pieces = _as_async_pieces(result, self._threads)
+            try:
+                async for piece in pieces:
+                    request.cancel.raise_if_cancelled()
+                    if piece:
+                        yield LLMChunk(text=str(piece))
+            finally:
+                await pieces.aclose()  # the user cut in, or the reply is done: stop the agent too
         yield LLMChunk(finish_reason="stop")
+
+
+def _in_thread(pool: ThreadPoolExecutor, fn: Callable[..., Any], *args: Any) -> asyncio.Future:
+    """Run fn on a worker thread, with this task's context (current_call() works there too)."""
+    return asyncio.get_running_loop().run_in_executor(pool, contextvars.copy_context().run, fn, *args)
 
 
 def _turn_argument(brain: Brain) -> Optional[str]:
@@ -190,11 +201,10 @@ async def _as_async_pieces(result, threads: Callable[[], ThreadPoolExecutor]) ->
 async def _from_thread(pieces, pool: ThreadPoolExecutor) -> AsyncIterator[str]:
     """A plain iterator's pieces, each one made on a worker thread. When the engine stops asking
     (the user cut in), a generator is closed there too, once the piece it's making is done."""
-    loop = asyncio.get_running_loop()
     step: Optional[asyncio.Future] = None
     try:
         while True:
-            step = loop.run_in_executor(pool, next, pieces, _END)
+            step = _in_thread(pool, next, pieces, _END)
             piece = await asyncio.shield(step)
             step = None
             if piece is _END:

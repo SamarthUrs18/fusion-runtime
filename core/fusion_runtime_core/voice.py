@@ -13,6 +13,9 @@ In an app with its own audio:
     async for audio in voice.run(mic_chunks(), playing=speaker.is_playing):
         speaker.play(audio)                    # 16-bit mono PCM at voice.output_rate
 
+The agent can end the conversation: a brain that takes `turn` calls `turn.call.end()`, and run() or
+talk() finishes once its last words have been heard.
+
 Named models need `pip install "fusion-runtime-core[speech]"`, and talk() needs `[audio]`.
 
 Voice is a thin layer over VoiceEngine, which it makes and loads for you: `voice.engine` is that
@@ -27,6 +30,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Union
 
 from fusion_runtime_core.brain import BrainLLM
+from fusion_runtime_core.call import Call
 from fusion_runtime_core.config import EngineSettings
 from fusion_runtime_core.contract.llm import LLMRuntime
 from fusion_runtime_core.contract.stt import STTRuntime, TranscribePace
@@ -38,6 +42,7 @@ from fusion_runtime_core.telemetry import describe_error, telemetry
 
 # What on() can listen for. The engine's own events are described in VoiceEngine.run_pipeline.
 EVENTS = ("transcript", "response", "interrupted", "turn_resumed", "echo_discarded", "error", "turn.trace",
+          "ended",  # the agent ended the conversation
           "download",  # a named model being fetched: {"model", "done", "total"} in bytes
           "audio_problem", "audio_ok")  # talk() only: the mic stopped, or sends only silence; and it's back
 
@@ -234,8 +239,10 @@ class Voice:
     # ---- conversations
 
     async def run(self, mic: AsyncIterator[bytes], *, playing: Optional[Callable[[], bool]] = None,
-                  on_event: Optional[Callable[[Event], Any]] = None) -> AsyncIterator[bytes]:
-        """One conversation: microphone audio in, the agent's voice out, until the microphone ends.
+                  on_event: Optional[Callable[[Event], Any]] = None,
+                  call: Optional[Call] = None) -> AsyncIterator[bytes]:
+        """One conversation: microphone audio in, the agent's voice out, until the microphone ends or
+        the agent ends it.
 
         mic       16-bit mono PCM chunks at EngineSettings.sample_rate (16 kHz by default), with the
                   agent's own voice removed if it plays on speakers
@@ -243,6 +250,8 @@ class Voice:
                   made faster than it's said, so this is what lets someone talk over the end of one.
                   Without it, audio is taken to play in real time as you receive it
         on_event  called with this conversation's events only; on() hears every conversation's
+        call      a Call of your own, to tell the brain who this is (Call(info={"user_id": 42})), or to
+                  end the conversation from your code (call.end())
 
         On "interrupted", drop the audio you haven't played yet.
         """
@@ -254,6 +263,8 @@ class Voice:
             raise TypeError("playing= is a function that says whether the speaker is playing, "
                             f"not {type(playing).__name__}")
         is_playing()  # one that can't be called like this fails here, not quietly during the conversation
+        if call is not None and not isinstance(call, Call):
+            raise TypeError(f"call= is a fusion_runtime_core.Call, not {type(call).__name__}")
         await self.load()
         barge_in = BargeInState()
 
@@ -266,7 +277,7 @@ class Voice:
         if self.greeting:
             greeting = {"greeting": self.greeting, "greeting_interruptible": self.greeting_interruptible}
         pipeline = self.engine.run_pipeline(mic, system_prompt=self.instructions, barge_in=barge_in,
-                                            on_event=hear, **greeting)
+                                            on_event=hear, call=call, **greeting)
         reporter = asyncio.create_task(self._report_playing(barge_in, is_playing))
         try:
             async for audio in pipeline:
@@ -296,7 +307,7 @@ class Voice:
 
     def talk(self, *, echo_cancellation: bool = True, input_device: Any = None, output_device: Any = None,
              show: bool = True) -> None:
-        """Talk to the agent with this machine's microphone and speakers, until Ctrl+C.
+        """Talk to the agent with this machine's microphone and speakers, until Ctrl+C or the agent ends it.
 
         The agent's own voice is removed from the microphone, so speakers work as well as headphones.
         echo_cancellation=False closes the microphone while the agent talks instead, so you can't
@@ -328,7 +339,8 @@ class Voice:
 
     async def talk_async(self, *, echo_cancellation: bool = True, input_device: Any = None,
                          output_device: Any = None, show: bool = True) -> None:
-        """talk(), for async code. Runs until its task is cancelled; the models stay loaded."""
+        """talk(), for async code. Runs until its task is cancelled or the agent ends the conversation;
+        the models stay loaded."""
         from fusion_runtime_core.audio.duplex_audio import DuplexAudio, _sounddevice
         from fusion_runtime_core.audio.echo_canceller import StreamingResampler
         from fusion_runtime_core.engine.audio_watch import AudioWatch
@@ -422,6 +434,8 @@ class _Printer:
             return f"Agent: {event['text']}" if event.get("text") else None
         if kind == "interrupted":
             return "       (you talked over it)"
+        if kind == "ended":
+            return "\nThe agent ended the conversation."
         if kind == "error":
             fix = f"\n       {event['fix']}" if event.get("fix") else ""
             return f"Error: {event.get('message', '')}{fix}"

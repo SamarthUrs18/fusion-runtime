@@ -19,6 +19,7 @@ import wave
 from pathlib import Path
 
 import numpy as np
+import websockets
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import exotel_side  # noqa: E402
@@ -28,6 +29,7 @@ import twilio_side  # noqa: E402
 
 PHONE_RATE = phone_call.PHONE_RATE
 FRAME = phone_call.FRAME_SAMPLES  # 20 ms of 8 kHz samples
+STAY_ON_LINE_S = 1.0  # after the answer to a recording, before hanging up: the agent may do it first
 PROVIDERS = {
     # name: (module, where its secret comes from, what the secret is)
     "twilio": (twilio_side, "FUSION_TWILIO_AUTH_TOKEN", "the Twilio auth token the server checks"),
@@ -62,12 +64,15 @@ async def speak_recording(call, speech: np.ndarray, listen_s: float, note, heard
         await asyncio.sleep(max(0.0, started + (i // FRAME + 1) * 0.02 - time.monotonic()))
     stopped = time.monotonic()
     heard_before = call.agent_audio_s
+    quiet_since = stopped
     deadline = stopped + listen_s
     while time.monotonic() < deadline and call.closed is None:
         await call.send_caller_audio(line_noise(1))
         await asyncio.sleep(0.02)
-        if call.agent_audio_s > heard_before and call.playback.ahead_s() == 0:
-            break  # the answer has played in full
+        if call.agent_audio_s == heard_before or call.playback.ahead_s() > 0:
+            quiet_since = time.monotonic()
+        elif time.monotonic() - quiet_since > STAY_ON_LINE_S:
+            break  # the answer has played in full, and the agent didn't hang up after it
     if call.agent_audio_s > heard_before:
         first = next((t for t in heard_at if t > stopped), stopped)
         note(f"agent answered: {call.agent_audio_s - heard_before:.1f} s of audio, the first of it "
@@ -158,10 +163,14 @@ async def main(args) -> int:
             await talk(call, audio, note)
     except (KeyboardInterrupt, asyncio.CancelledError):
         pass
+    except websockets.ConnectionClosed:  # the agent hung up while we were still sending the line
+        await asyncio.wait({listener}, timeout=1)
     finally:
         if call.closed is None:
             await call.hang_up()
             note("hung up")
+        else:
+            note("the agent's side hung up")
         await asyncio.wait_for(listener, 5)
         if audio is not None:
             audio.stop()

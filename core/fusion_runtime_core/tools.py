@@ -26,12 +26,23 @@ interruption for every call on the server. Each call has a timeout
 Python can't stop a thread, so an ordinary function that times out keeps
 running in the background; its result is dropped.
 
+A tool that needs to know who is calling, or to end the call, takes a parameter typed `Call` (any
+name). The engine fills it in, and the model never sees it (see fusion_runtime_core.call):
+
+    @tool
+    async def my_orders(call: Call) -> list:
+        \"\"\"Look up the caller's recent orders.\"\"\"
+        return await shop.orders(phone=call.caller)
+
+`Agent(tools=[..., hang_up])` lets the model end the call itself.
+
 A tool that fails doesn't end the call. The model is told what went wrong
 (`error: ...`) and can apologise, ask again or try something else. Arguments
 and results are content: telemetry only logs them when content logging is on.
 """
 import asyncio
 import collections.abc
+import contextvars
 import enum
 import functools
 import inspect
@@ -42,6 +53,7 @@ import typing
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
+from fusion_runtime_core.call import Call, _running_for
 from fusion_runtime_core.contract import ToolSpec
 
 DEFAULT_TIMEOUT_S = 10.0
@@ -92,6 +104,7 @@ class Tool:
     timeout_s: float = DEFAULT_TIMEOUT_S
     _signature: inspect.Signature = field(default=None, repr=False, compare=False)  # type: ignore[assignment]
     _enums: Mapping[str, type] = field(default_factory=dict, repr=False, compare=False)  # parameter -> Enum class
+    _call_parameter: Optional[str] = field(default=None, repr=False, compare=False)  # the one typed `Call`, if any
 
     @property
     def spec(self) -> ToolSpec:
@@ -101,7 +114,7 @@ class Tool:
         """Still the plain function, so it can be called and tested directly."""
         return self.fn(*args, **kwargs)
 
-    async def run(self, arguments: str) -> ToolResult:
+    async def run(self, arguments: str, call: Optional[Call] = None) -> ToolResult:
         """Call the tool with the model's JSON arguments. Never raises, except for cancellation."""
         started = asyncio.get_running_loop().time()
 
@@ -113,15 +126,18 @@ class Tool:
             kwargs = self._arguments(arguments)
         except ToolError as e:
             return result(f"error: {e}", "bad_arguments")
+        if self._call_parameter is not None:
+            kwargs[self._call_parameter] = call if call is not None else Call()
         try:
-            if inspect.iscoroutinefunction(self.fn):
-                value = await asyncio.wait_for(self.fn(**kwargs), self.timeout_s)
-            else:
-                loop = asyncio.get_running_loop()
-                call = functools.partial(self.fn, **kwargs)
-                value = await asyncio.wait_for(loop.run_in_executor(None, call), self.timeout_s)
-                if inspect.isawaitable(value):  # a plain function that returned a coroutine
-                    value = await asyncio.wait_for(value, self.timeout_s)
+            with _running_for(call):
+                if inspect.iscoroutinefunction(self.fn):
+                    value = await asyncio.wait_for(self.fn(**kwargs), self.timeout_s)
+                else:
+                    in_context = functools.partial(contextvars.copy_context().run, self.fn, **kwargs)
+                    value = await asyncio.wait_for(
+                        asyncio.get_running_loop().run_in_executor(None, in_context), self.timeout_s)
+                    if inspect.isawaitable(value):  # a plain function that returned a coroutine
+                        value = await asyncio.wait_for(value, self.timeout_s)
         except asyncio.TimeoutError:
             return result(f"error: {self.name} took longer than {self.timeout_s:g} s and was stopped", "timeout")
         except asyncio.CancelledError:
@@ -140,8 +156,9 @@ class Tool:
         signature = self._signature or inspect.signature(self.fn)
         accepts_any = any(p.kind is p.VAR_KEYWORD for p in signature.parameters.values())
         known = {name for name, p in signature.parameters.items() if p.kind in (p.POSITIONAL_OR_KEYWORD, p.KEYWORD_ONLY)}
+        known.discard(self._call_parameter)  # filled in by the engine, never by the model
         unknown = sorted(set(parsed) - known)
-        if unknown and not accepts_any:
+        if self._call_parameter in parsed or (unknown and not accepts_any):
             raise ToolError(f"{self.name} has no parameter {', '.join(unknown)}; it takes {', '.join(sorted(known)) or 'none'}")
         missing = [name for name in self.parameters.get("required", ()) if name not in parsed]
         if missing:
@@ -211,12 +228,18 @@ def _build(fn: Callable[..., Any], *, name: Optional[str] = None, description: O
     properties: Dict[str, Any] = {}
     required: List[str] = []
     enums: Dict[str, type] = {}
+    call_parameter: Optional[str] = None
     for param in signature.parameters.values():
         if param.kind in (param.VAR_POSITIONAL, param.VAR_KEYWORD):
             continue
         if param.kind is param.POSITIONAL_ONLY:
             raise ToolError(f"{tool_name}({param.name}) is positional-only; the model passes arguments by name")
         hint = hints.get(param.name, Any)
+        if _is_call(hint):
+            if call_parameter is not None:
+                raise ToolError(f"{tool_name} takes the Call twice ({call_parameter} and {param.name}); once is enough")
+            call_parameter = param.name
+            continue
         schema = _schema(hint, f"{tool_name}({param.name})")
         enum_class = _enum_of(hint)
         if enum_class is not None:
@@ -232,7 +255,7 @@ def _build(fn: Callable[..., Any], *, name: Optional[str] = None, description: O
     if required:
         parameters["required"] = required
     return Tool(fn=fn, name=tool_name, description=tool_description, parameters=parameters,
-                timeout_s=float(timeout_s), _signature=signature, _enums=enums)
+                timeout_s=float(timeout_s), _signature=signature, _enums=enums, _call_parameter=call_parameter)
 
 
 _SIMPLE = {str: "string", int: "integer", float: "number", bool: "boolean"}
@@ -271,6 +294,13 @@ def _schema(hint: Any, where: str) -> Dict[str, Any]:
         return {"type": "object"}
     raise ToolError(f"{where}: the type {getattr(hint, '__name__', hint)!r} can't be described to the model; "
                     "use str, int, float, bool, Literal, an Enum, or lists and dicts of those")
+
+
+def _is_call(hint: Any) -> bool:
+    """Call, or Optional[Call]."""
+    if typing.get_origin(hint) in (Union, types.UnionType):
+        return [a for a in typing.get_args(hint) if a is not type(None)] == [Call]
+    return hint is Call
 
 
 def _enum_of(hint: Any) -> Optional[type]:
@@ -335,3 +365,12 @@ def _as_text(value: Any) -> str:
     if len(text) > MAX_RESULT_CHARS:
         text = text[:MAX_RESULT_CHARS] + " …(cut: the result was too long)"
     return text
+
+
+@tool
+async def hang_up(call: Call) -> str:
+    """End the call. Use it only when the caller has said goodbye, or has confirmed there is nothing else
+    they need. Say a short goodbye in the same reply.
+    """
+    call.end()
+    return "The call ends after your next words: say a short goodbye, nothing else."

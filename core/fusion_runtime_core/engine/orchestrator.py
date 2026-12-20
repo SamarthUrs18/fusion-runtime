@@ -13,6 +13,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import AsyncIterator, Dict, List, Optional, Sequence, Tuple
 
+from fusion_runtime_core.call import Call
 from fusion_runtime_core.config import EngineSettings
 from fusion_runtime_core.contract import (
     Cancelled,
@@ -36,7 +37,7 @@ from fusion_runtime_core.engine.streaming import PartialTranscript, TurnTranscri
 from fusion_runtime_core.engine.text import END_OF_REPLY, REPLY_CUT_OFF, speakable_segments, words
 from fusion_runtime_core.telemetry import SessionTrace, describe_error, tag_stage, telemetry
 from fusion_runtime_core.telemetry.errors import STAGE_ATTR
-from fusion_runtime_core.tools import Tool, ToolResult
+from fusion_runtime_core.tools import Tool, ToolResult, hang_up
 from fusion_runtime_core.turns.numbers import default_wait_rules
 from fusion_runtime_core.vad import TurnState, VADBase
 from fusion_runtime_core.vad.silero import SileroVAD
@@ -50,6 +51,12 @@ FINALIZE_AFTER_SILENCE_MS = 150
 
 # A lookup cut in on gets this long more to finish, so its result informs the next answer
 INTERRUPTED_TOOL_GRACE_S = 2.0
+
+# Ending a call: how long after the agent's last words should have been played the call closes (audio
+# reaches a client a little late), and how long a client that says it's still playing them is waited for
+PLAYED_MARGIN_S = 0.3
+STILL_PLAYING_LIMIT_S = 10.0
+
 
 class VoiceEngine:
     """The real-time conversation loop, given its models.
@@ -204,6 +211,7 @@ class VoiceEngine:
         tools: Sequence[Tool] = (),
         greeting: Optional[str] = None,
         greeting_interruptible: bool = True,
+        call: Optional[Call] = None,
     ) -> AsyncIterator[bytes]:
         """
         Main pipeline: Audio → STT → LLM → TTS → Audio
@@ -214,6 +222,9 @@ class VoiceEngine:
 
         greeting — said as soon as the pipeline starts, before the caller speaks.
         greeting_interruptible — False: talking over the greeting doesn't stop it.
+
+        call — who is calling, for tools and the brain (fusion_runtime_core.call); one is made if not
+        given. `call.end()` ends the conversation, once what the agent is saying has been heard.
 
         audio_stream — the microphone: 16-bit mono PCM at the configured sample_rate (16 kHz
         by default; anything else is resampled to 16 kHz).
@@ -236,6 +247,8 @@ class VoiceEngine:
             model raised): nothing was said for it, and the conversation keeps listening. After
             `max_failed_turns` failures in a row (TurnSettings, 3 by default) run_pipeline
             raises the last one instead, with the failed turn's id as `fusion_turn_id`
+          {"type": "ended"} — the agent ended the call (`call.end()`), its last words have been
+            heard, and run_pipeline is about to finish
           {"type": "turn.trace", "turn_id": ..., "summary": {...}, "timeline": [...]}
 
         `trace` collects the per-turn timeline and telemetry for this
@@ -253,6 +266,8 @@ class VoiceEngine:
         trace = trace if trace is not None else SessionTrace()
         if trace.on_turn_trace is None:
             trace.on_turn_trace = lambda turn_trace: emit({"type": "turn.trace", **turn_trace})
+        call = call if call is not None else Call()
+        call._start(trace.session_id)
 
         # Reset state
         await self.vad.reset()
@@ -291,7 +306,7 @@ class VoiceEngine:
             # Stage 2: LLM Streaming (consumes STT partials)
             llm_stream = self._llm_stage(
                 stt_stream, system_prompt, emit, turn_state, stt_reset, barge_in, trace, tools=tools,
-                greeting=greeting, greeting_interruptible=greeting_interruptible,
+                greeting=greeting, greeting_interruptible=greeting_interruptible, call=call,
             )
 
             # Stage 3: TTS Streaming (consumes LLM tokens)
@@ -821,6 +836,7 @@ class VoiceEngine:
         tools: Sequence[Tool] = (),
         greeting: Optional[str] = None,
         greeting_interruptible: bool = True,
+        call: Optional[Call] = None,
     ) -> AsyncIterator[str]:
         """LLM streaming, gated by real (forward-measured) silence rather
         than reacting only when new STT text happens to arrive.
@@ -846,6 +862,9 @@ class VoiceEngine:
             llm_config = getattr(self.config, "llm", None)
             conversation = Conversation.for_context(
                 system_prompt, getattr(llm_config, "n_ctx", None), getattr(llm_config, "max_tokens", None))
+        if call is None:
+            call = Call()
+            call._start(trace.session_id if trace is not None else None)
         llm_scheduler = self.scheduler("llm")
         tool_specs = tuple(t.spec for t in tools)
         tools_by_name = {t.name: t for t in tools}
@@ -1276,7 +1295,8 @@ class VoiceEngine:
             # caller always hears an answer instead of a loop of calls.
             try:
                 for tool_round in range(max_tool_rounds + 1):
-                    offered = tool_specs if tool_round < max_tool_rounds else ()
+                    # Once a tool has ended the call, only the goodbye is left to say
+                    offered = tool_specs if tool_round < max_tool_rounds and not call.ending else ()
                     round_text = round_text_now = ""
                     tool_calls: tuple = ()
                     # A new turn has nothing buffered to play, so it's due now. Playback-aware
@@ -1292,6 +1312,7 @@ class VoiceEngine:
                         tools=offered,
                         turn_id=turn_id,
                         replaces_turn=replaces,
+                        call=call,
                     )
                     async with llm_scheduler.slot(request) as slot:
                         if turn is not None:
@@ -1419,7 +1440,16 @@ class VoiceEngine:
                         response_buffer += " "  # the reply continues after the tools, as a new sentence
                     asked = Message(role="assistant", content=round_text, tool_calls=tool_calls)
                     messages = [*messages, asked]
-                    results, cut_off = await self._run_tools(tool_calls, tools_by_name, barge_in, trace, turn)
+                    results, cut_off = await self._run_tools(tool_calls, tools_by_name, barge_in, trace, turn, call)
+                    if (call.ending and not cut_off and round_text.strip()
+                            and all(tools_by_name.get(asked_for.name) is hang_up for asked_for in tool_calls)):
+                        # "Goodbye!" came with the hang up: nothing is left to say, so the model isn't
+                        # asked again (it would say goodbye twice)
+                        if emit and not final_sent:
+                            final_sent = True
+                            emit({"type": "response", "text": response_buffer.strip(), "is_final": True})
+                        finish_reason = "stop"
+                        break
                     if barge_in is not None:
                         barge_in.reply.next_round()  # what's said next is the answer after the tools
                     if results is not None:
@@ -1469,6 +1499,8 @@ class VoiceEngine:
             # A call cut off before its results came back isn't kept: its words ("Let me check.")
             # are the last round's text, stored as the reply.
             interrupted = finish_reason == "interrupted"
+            if interrupted and call.ending:
+                call_goes_on()
             if answer_dropped:
                 reply_text = ""
             elif interrupted:
@@ -1485,6 +1517,26 @@ class VoiceEngine:
             recorded_reply = (stored, barge_in.reply) if stored is not None and not interrupted and barge_in else None
             response_buffer = ""
             first_token = True
+
+        def call_goes_on() -> None:
+            """They talked over the agent's last words: they have more to say, so it doesn't hang up."""
+            call._go_on()
+            if trace is not None:
+                trace.event("call.goes_on", stage="turn",
+                            hint="the caller talked over the agent's last words, so the call wasn't ended")
+
+        async def last_words_heard() -> bool:
+            """Wait until what the agent was saying has been played. False if they talked over it."""
+            while barge_in is not None and not accumulate_task.done():  # done: they've already left
+                if barge_in.fired_at is not None and barge_in.fired_at >= call._asked_at:
+                    return False
+                over = (barge_in.reply.plays_until or 0.0) if not barge_in.fired else 0.0
+                late_s = time.monotonic() - over - PLAYED_MARGIN_S
+                # A client that says it's still playing is believed, for a while: it may have gone silent
+                if late_s >= 0 and (not barge_in.playing or late_s >= STILL_PLAYING_LIMIT_S):
+                    return True
+                await asyncio.sleep(0.02)
+            return True
 
         def turn_cleared() -> None:
             """Ready for the next turn after one that ended without a reply."""
@@ -1642,6 +1694,8 @@ class VoiceEngine:
             except Cancelled:
                 # The request was stopped (the user cut in): an interrupted turn, not a failed one.
                 turn_cleared()
+                if call.ending:
+                    call_goes_on()
                 yield REPLY_CUT_OFF
                 return
             except Exception as e:
@@ -1659,21 +1713,40 @@ class VoiceEngine:
         watcher_task = asyncio.create_task(watch_for_turn_end())
         ready_wait: Optional[asyncio.Task] = None
         acknowledge_wait: Optional[asyncio.Task] = None
+        end_wait: Optional[asyncio.Task] = None
         try:
             if greeting and greeting.strip():
                 async with contextlib.aclosing(speak_greeting(greeting.strip())) as tokens:
                     async for token in tokens:
                         yield token
             while True:
+                if call.ending:
+                    if not await last_words_heard():
+                        call_goes_on()
+                        continue
+                    call._ended = True
+                    if trace is not None:
+                        trace.event("call.ended_by_agent", stage="turn")
+                    if emit:
+                        emit({"type": "ended"})
+                    return
                 ready_wait = asyncio.create_task(turn_ready.wait())
                 acknowledge_wait = asyncio.create_task(acknowledge_ready.wait())
+                end_wait = asyncio.create_task(call._wake.wait())
                 done, _ = await asyncio.wait(
-                    {ready_wait, accumulate_task, acknowledge_wait},
+                    {ready_wait, accumulate_task, acknowledge_wait, end_wait},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
-                acknowledge_wait.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await acknowledge_wait
+                for waiting in (acknowledge_wait, end_wait):
+                    waiting.cancel()
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await waiting
+
+                if call.ending and not accumulate_task.done():
+                    ready_wait.cancel()  # a turn that's ready is still there if the call goes on
+                    with contextlib.suppress(asyncio.CancelledError):
+                        await ready_wait
+                    continue
 
                 if acknowledge_wait in done and ready_wait not in done and not accumulate_task.done():
                     acknowledge_ready.clear()
@@ -1716,14 +1789,14 @@ class VoiceEngine:
             # A caller who hangs up stops this while it waits for the next turn: left pending,
             # that wait was collected later and printed "Task was destroyed but it is pending!"
             # in the middle of the next call (pod, 2 and 3 Nov)
-            for waiting in (ready_wait, acknowledge_wait):
+            for waiting in (ready_wait, acknowledge_wait, end_wait):
                 if waiting is not None:
                     waiting.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await accumulate_task
             with contextlib.suppress(asyncio.CancelledError):
                 await watcher_task
-            for waiting in (ready_wait, acknowledge_wait):
+            for waiting in (ready_wait, acknowledge_wait, end_wait):
                 if waiting is not None:
                     with contextlib.suppress(asyncio.CancelledError):
                         await waiting
@@ -1741,7 +1814,8 @@ class VoiceEngine:
         )
 
     async def _run_tools(self, calls, tools_by_name: Dict[str, Tool], barge_in: Optional[BargeInState],
-                         trace: Optional[SessionTrace], turn) -> Tuple[Optional[List[ToolResult]], bool]:
+                         trace: Optional[SessionTrace], turn,
+                         conversation_call: Optional[Call] = None) -> Tuple[Optional[List[ToolResult]], bool]:
         """Run the calls the model asked for, together: (their results, whether the caller cut in).
 
         Talking over the wait stops the answer, but the lookups get INTERRUPTED_TOOL_GRACE_S more to
@@ -1761,7 +1835,7 @@ class VoiceEngine:
                 result = ToolResult(f"error: there is no tool named {call.name!r}; the tools are: {known}",
                                     ok=False, error="unknown_tool")
             else:
-                result = await tool.run(call.arguments)
+                result = await tool.run(call.arguments, conversation_call)
             if turn is not None:
                 turn.add("tool_calls")
                 turn.add("tool_ms", result.duration_ms)

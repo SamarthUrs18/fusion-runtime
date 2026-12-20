@@ -48,6 +48,9 @@ _EXPORTS = {
     "Wait": "fusion_runtime_core.contract.turn",
     "tool": "fusion_runtime.tools",
     "Tool": "fusion_runtime.tools",
+    "hang_up": "fusion_runtime.tools",
+    "Call": "fusion_runtime_core.call",
+    "current_call": "fusion_runtime_core.call",
     "PipelineOrchestrator": "fusion_runtime.engine",
     "run_single_turn": "fusion_runtime.engine",
 }
@@ -68,7 +71,8 @@ if TYPE_CHECKING:  # let editors and type checkers see the real names
         VADConfig,
     )
     from fusion_runtime.engine import PipelineOrchestrator, run_single_turn
-    from fusion_runtime.tools import Tool, tool
+    from fusion_runtime.tools import Tool, hang_up, tool
+    from fusion_runtime_core.call import Call, current_call
     from fusion_runtime_core.contract.stt import TranscribePace
     from fusion_runtime_core.contract.turn import Wait, WaitRule
     from fusion_runtime_core.langgraph_brain import LangGraphBrain

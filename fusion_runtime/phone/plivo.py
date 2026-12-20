@@ -20,8 +20,9 @@ import base64
 import hashlib
 import hmac
 import json
+from collections import OrderedDict
 from dataclasses import dataclass
-from typing import Any, Dict, Iterable, Optional
+from typing import Any, Dict, Iterable, Optional, Tuple
 from urllib.parse import urlsplit, urlunsplit
 from xml.sax.saxutils import escape, quoteattr
 
@@ -114,14 +115,34 @@ async def read_start(websocket, timeout_s: float = START_TIMEOUT_S) -> Start:
         raise NotThisProvider(f"no start event within {timeout_s:.0f} s") from None
 
 
+class Answered:
+    """Who called whom, kept from Plivo's answer request until the call's stream connects: the stream
+    only carries the call's id. An id nobody connects is dropped once there are `most` newer ones."""
+
+    def __init__(self, most: int = 1000):
+        self._most = most
+        self._numbers: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+
+    def add(self, call_id: str, caller: str, called: str) -> None:
+        if not call_id or call_id in self._numbers:
+            return  # the first is Plivo's: nobody else knows the id before the call is answered
+        self._numbers[call_id] = (caller[:64], called[:64])
+        while len(self._numbers) > self._most:
+            self._numbers.popitem(last=False)
+
+    def take(self, call_id: str) -> Tuple[Optional[str], Optional[str]]:
+        return self._numbers.pop(call_id, (None, None))
+
+
 class PlivoLink(PhoneLink):
     """A phone call on Plivo Audio Streams: 8 kHz μ-law, checkpoints, clearAudio."""
 
     kind = "plivo"
 
-    def __init__(self, websocket, start: Start, pipeline_rate: int, reply_rate: int):
+    def __init__(self, websocket, start: Start, pipeline_rate: int, reply_rate: int,
+                 caller: Optional[str] = None, called: Optional[str] = None):
         super().__init__(websocket, start.call_id, start.stream_id, line_rate=PHONE_RATE, encoding=MULAW,
-                         pipeline_rate=pipeline_rate, reply_rate=reply_rate)
+                         pipeline_rate=pipeline_rate, reply_rate=reply_rate, caller=caller, called=called)
         self.start = start
 
     def parse(self, data: Dict[str, Any]):

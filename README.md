@@ -171,6 +171,39 @@ calling on), llama-server (`--jinja`) or a hosted API. The in-process
 llama.cpp runtime can't, and `frun up` says so at startup. A runnable version is
 [`examples/tools_agent.py`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/examples/tools_agent.py).
 
+### Who is calling, and hanging up
+
+A tool that needs to know who is calling takes a parameter typed `Call`. fusion fills it in, and
+the model never sees it. `hang_up` is a ready-made tool that lets the model end the call:
+
+```python
+from fusion_runtime import Agent, Call, hang_up, tool
+
+@tool
+async def my_orders(call: Call) -> list:
+    """Look up the caller's recent orders."""
+    return await shop.orders(phone=call.caller)      # None if the number is withheld, or in a browser
+
+agent = Agent(
+    prompt="... When the caller says goodbye, say a short goodbye and call hang_up.",
+    tools=[my_orders, hang_up],
+)
+```
+
+- **`call.caller` and `call.called`** are the two phone numbers, as the provider writes them, and
+  `call.via` is `twilio`, `exotel`, `plivo` or `websocket`. A caller's number can be faked: use it to
+  find an order, not to prove who someone is. It isn't logged, unless you log content.
+- **`call.info`** is a dict for anything you want to remember during the call.
+- **`call.end()`** ends the call from a tool of your own, once its result has been said.
+- **The goodbye is heard first.** The call closes after the agent's last words have played. If the
+  caller talks over them, they have more to say, and the call goes on.
+- **Try it with your model.** Whether it hangs up at the right moment is the model's decision, and
+  very small ones may never do it (Qwen 0.5B never did in our test). Otherwise the call ends when the
+  caller hangs up, or after 60 s without speech (`FUSION_MAX_SILENCE_S`).
+
+On Twilio and Plivo, the call is over when fusion closes it. On Exotel, the call flow moves on to the
+applet after Voicebot, so make that one a hang-up.
+
 ### Answering from your own documents
 
 Retrieval is a tool like any other: a function that takes the caller's question and returns a few
@@ -233,6 +266,11 @@ A function works too: `async def brain(messages)` that yields the reply's text. 
 conversation as fusion keeps it (only what the caller heard; `messages[i].cut_off` marks a reply
 they talked over). A runnable version is
 [`examples/langgraph_agent.py`](https://github.com/SamarthUrs18/fusion-runtime/blob/main/examples/langgraph_agent.py).
+
+The agent gets the call too: `turn.call` in a function that takes `turn`
+(`async def agent(messages, turn)`), or `current_call()` in anything it runs, such as a LangGraph tool.
+`call.caller` is who is calling, and `call.end()` hangs up after this reply
+([more](#who-is-calling-and-hanging-up)).
 
 ## On your own site
 
@@ -637,10 +675,15 @@ layout, the design rules a review will hold you to, and how to add a runtime.
 
 ## License
 
-[Apache-2.0](https://github.com/SamarthUrs18/fusion-runtime/blob/main/LICENSE). Embed it in a commercial product, rebrand it, ship it closed — keep the
+[Apache-2.0](https://github.com/SamarthUrs18/fusion-runtime/blob/main/LICENSE). Use it in a commercial product, change it, rebrand it. Keep the
 copyright notice and the `NOTICE` file in what you distribute, and don't use the project's name
 to imply it endorses you.
 
 The models it downloads by default are permissive too (Whisper MIT, Silero VAD MIT, Qwen2.5
-Apache-2.0, Kokoro Apache-2.0), so the whole default path is clear for commercial use. A model
-you point it at yourself carries its own licence — check that one before you ship it.
+Apache-2.0, Kokoro Apache-2.0). A model you point it at yourself carries its own licence: check that
+one before you ship it.
+
+**One thing to know before you ship it inside a closed product.** Kokoro's text goes through
+`phonemizer` and `espeak-ng`, which are GPL-3.0. Running them, on your server or a client's, for any
+business is fine. Handing people software that contains them brings the GPL's terms with it. A
+different text-to-speech, or `fusion-runtime-core` without `[speech]`, has neither.

@@ -128,11 +128,15 @@
 
   var linkRefused = false;  // said once, in plain words; the close that follows mustn't replace it
 
+  var agentEnded = false;
+  session.on("ended", function () { agentEnded = true; });
+
   session.on("state", function (event) {
     if (event.state === "connecting") { linkRefused = false; say("Connecting…"); }
     else if (event.state === "idle") { meter.style.width = "0"; if (!linkRefused) say(""); }
     else if (linkRefused) return;
     else if (event.state === "live") say("Listening. Speak whenever you like.");
+    else if (event.state === "closed" && agentEnded) { agentEnded = false; say("The agent ended the conversation."); }
     else if (event.state === "closed") say("The server closed the connection" +
       (event.detail ? " (" + event.detail + ")" : "") + ".", true);
   });

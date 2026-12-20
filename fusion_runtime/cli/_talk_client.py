@@ -256,6 +256,8 @@ class VoiceChatClient:
             print(f"\n{format_turn_summary(msg.get('summary', {}))}")
             if self.verbose and msg.get("timeline"):
                 print(format_timeline(msg["timeline"]))
+        elif mtype == "ended":
+            print("\n👋 The agent ended the call.")
         elif mtype == "error":
             print(f"\n{format_error(msg)}")
         else:

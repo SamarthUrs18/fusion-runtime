@@ -44,6 +44,11 @@ class Link:
         self.websocket = websocket
         self.trace = None
         self.controls: Callable[[Dict], None] = lambda message: None  # set by the session
+        self._sending: set = set()  # events on their way out
+        # Who is calling, when the line says (a phone provider): what tools see as call.caller
+        self.caller: Optional[str] = None
+        self.called: Optional[str] = None
+        self.call_id: Optional[str] = None  # the phone provider's own id
 
     def describe(self) -> Dict[str, Any]:
         """For session.start: what kind of caller this is. No content."""
@@ -64,6 +69,13 @@ class Link:
     async def fail(self, payload: Dict[str, Any], close_code: int) -> None:
         with contextlib.suppress(Exception):
             await self.websocket.close(code=close_code)
+
+    async def hang_up(self) -> None:
+        """The agent ended the call: close the line, once what was sent before has gone out."""
+        if self._sending:
+            await asyncio.wait(self._sending, timeout=1.0)
+        with contextlib.suppress(Exception):
+            await self.websocket.close(code=1000)
 
     def gone(self, exc: Optional[BaseException] = None) -> bool:
         return client_gone(self.websocket, exc)
@@ -90,9 +102,11 @@ class Link:
                                      error=describe_error(e, "server"), event_type=payload.get("type")
                                      or payload.get("event"))
         try:
-            asyncio.get_running_loop().create_task(send())
+            task = asyncio.get_running_loop().create_task(send())
         except RuntimeError:
-            pass
+            return
+        self._sending.add(task)
+        task.add_done_callback(self._sending.discard)
 
 
 class BrowserLink(Link):

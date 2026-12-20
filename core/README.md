@@ -89,6 +89,12 @@ async for audio in voice.run(mic_chunks(), playing=speaker.is_playing):
 - **`stt` and `tts`** are names of [speech models](#your-own-speech-and-models), downloaded when the
   voice first loads (`download=False` raises instead, and nothing goes over the network), or your own
   `FunctionSTT` and `FunctionTTS`. `await voice.load()` gets them ready before the first conversation.
+- **The agent can end the conversation.** A brain that takes `turn` calls `turn.call.end()`. The
+  goodbye is heard first, then `run()` or `talk()` finishes (and `ended` is sent). If the person talks
+  over the goodbye, the conversation goes on.
+- **`run(..., call=Call(info={"user_id": 42}))`** tells the brain who this is: it reads
+  `turn.call.info`. Keep the `Call` to end the conversation from your own code, such as a button
+  (`call.end()`, from any thread).
 - **`await voice.talk_async()`** is `talk()` for async code and notebooks.
 
 **Echo.** In an app that plays through speakers, the agent's voice comes back into the microphone.
@@ -206,6 +212,19 @@ async def brain(messages, turn):
     turn.replaces     # set when the user paused, your agent was asked, then they carried on:
                       # that turn is withdrawn and messages[-1] holds both parts. Undo or ignore
                       # what you did for it, or your agent acts twice.
+    turn.call         # the conversation: turn.call.info, and turn.call.end() to finish it
+```
+
+Code deeper in the agent, such as a LangGraph tool, gets the same call from `current_call()`:
+
+```python
+from fusion_runtime_core import current_call
+
+@langchain_tool
+def finish() -> str:
+    """End the conversation, once the person has nothing else."""
+    current_call().end()
+    return "Say a short goodbye."
 ```
 
 A plain `def` brain (or one that returns a plain iterator) runs on worker threads, so a blocking
@@ -290,3 +309,7 @@ Each call takes about 0.1 ms on a laptop CPU.
 ## Licence
 
 Apache-2.0. The bundled Silero VAD model is MIT (Silero Team); see `NOTICE`.
+
+The `[speech]` extra installs `phonemizer` and `espeak-ng`, which Kokoro needs and which are GPL-3.0.
+Running them is fine for any business; an app you hand to people with them inside comes under the
+GPL's terms. The core on its own, with your own text-to-speech, has neither.

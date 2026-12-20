@@ -145,6 +145,7 @@
    * session.stop()   hang up
    * session.on(type, fn) where type is one of:
    *   state ("idle" | "connecting" | "live" | "closed" | "error")
+   *   ended   the agent ended the conversation ("closed" follows)
    *   level (0..1 microphone loudness, ~25x a second)
    *   transcript, response, interrupted, turn_resumed, echo_discarded, trace, error
    *   message (every server message, raw)
@@ -254,12 +255,14 @@
         reject(new Error("couldn't reach " + socketUrl(self.options, null)));
       };
       ws.onclose = function (event) {
-        var why = self._refusal || event.reason || ("code " + event.code);
+        var why = self._refusal || (self._ended ? "the agent ended the conversation" : event.reason)
+          || ("code " + event.code);
         if (self.state === "live") self._setState("closed", why);
         // A socket refused before it went live never reached "live", so the
         // reason would otherwise be dropped entirely.
         else if (self._refusal) self.emit("error", { message: self._refusal });
         self._refusal = null;
+        self._ended = false;
         self.stop();
       };
       ws.onmessage = function (event) {
@@ -301,6 +304,10 @@
         this._discarding = true;
         this.flush();
         this.emit("interrupted", msg);
+        break;
+      case "ended":
+        this._ended = true;
+        this.emit("ended", msg);
         break;
       case "turn.trace":
         this.emit("trace", msg);

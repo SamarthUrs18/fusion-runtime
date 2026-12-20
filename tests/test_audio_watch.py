@@ -93,7 +93,7 @@ class EchoOrchestrator:
     async def shutdown(self):
         pass
 
-    async def run_pipeline(self, audio_stream, system_prompt, on_event=None, barge_in=None, trace=None, tools=()):
+    async def run_pipeline(self, audio_stream, system_prompt, on_event=None, barge_in=None, trace=None, tools=(), call=None):
         async for _chunk in audio_stream:
             if False:
                 yield b""

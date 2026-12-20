@@ -52,6 +52,7 @@ from fusion_runtime.telemetry import (
     telemetry,
 )
 from fusion_runtime.transport import BrowserLink, Link
+from fusion_runtime_core.call import Call
 
 
 def _described_with_overrides(agent, config) -> dict:
@@ -708,8 +709,11 @@ async def twilio_incoming_call(request: Request):
     token = auth.tokens.mint(twilio.PRINCIPAL).token
     telemetry.emit("phone.incoming", stage="server", provider="twilio", call_sid=form.get("CallSid"),
                    **telemetry.content(form.get("From"), "caller"))
-    return Response(twilio.connect_twiml(twilio.stream_url(url), {"token": token, "call_sid": form.get("CallSid", "")}),
-                    media_type="text/xml")
+    return Response(twilio.connect_twiml(twilio.stream_url(url), {
+        "token": token, "call_sid": form.get("CallSid", ""),
+        # back to us on the stream, for the agent's tools; signed by Twilio above
+        **{name: form[field][:256] for name, field in (("caller", "From"), ("called", "To")) if form.get(field)},
+    }), media_type="text/xml")
 
 
 @app.websocket(twilio.STREAM_PATH)
@@ -794,6 +798,9 @@ async def exotel_stream(websocket: WebSocket):
                                         reply_rate=orchestrator.config.tts.sample_rate), principal)
 
 
+_plivo_answered = plivo.Answered()
+
+
 @app.post(plivo.ANSWER_PATH, include_in_schema=False)
 async def plivo_answer(request: Request):
     """A call to a Plivo number whose answer URL points here: stream it to us. Carries no secret:
@@ -816,6 +823,7 @@ async def plivo_answer(request: Request):
                         media_type="application/xml")
     telemetry.emit("phone.incoming", stage="server", provider="plivo", call_sid=form.get("CallUUID"),
                    **telemetry.content(form.get("From"), "caller"))
+    _plivo_answered.add(form.get("CallUUID", ""), form.get("From", ""), form.get("To", ""))
     return Response(plivo.stream_xml(plivo.stream_url(_request_url(request))), media_type="application/xml")
 
 
@@ -844,8 +852,10 @@ async def plivo_stream(websocket: WebSocket):
         with contextlib.suppress(Exception):
             await _refuse_phone_stream(websocket, plivo.STREAM_PATH, str(e))
         return
+    caller, called = _plivo_answered.take(start.call_id)
     await _phone_call(plivo.PlivoLink(websocket, start, pipeline_rate=orchestrator.config.sample_rate,
-                                      reply_rate=orchestrator.config.tts.sample_rate), plivo.PRINCIPAL)
+                                      reply_rate=orchestrator.config.tts.sample_rate,
+                                      caller=caller, called=called), plivo.PRINCIPAL)
 
 
 async def _voice_session(link: Link, principal: Principal) -> None:
@@ -859,6 +869,7 @@ async def _voice_session(link: Link, principal: Principal) -> None:
     end_reason = "client_disconnected"
     error_code = None
     trace = SessionTrace(session_id=session_id)
+    call = Call(caller=link.caller, called=link.called, via=link.kind, provider_id=link.call_id)
     _active_sessions.add(session_id)
     _live_sessions[session_id] = (principal.fingerprint, link)
 
@@ -989,6 +1000,7 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                     on_event=link.event,
                     barge_in=barge_in,
                     trace=trace,
+                    call=call,
                     tools=agent.tools if agent is not None else (),
                     # only when there is one, so an orchestrator written before greetings still fits
                     **({"greeting": greeting} if (greeting := greeting_for(agent)) else {}),
@@ -1017,6 +1029,9 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                 exc = task.exception()
                 if exc is not None and not link.gone(exc):
                     raise exc
+            if call.ended:
+                end_reason = "agent_ended"
+                await link.hang_up()
 
         except BadAudioFormat as e:
             end_reason, error_code = "bad_audio_format", "bad_audio_format"

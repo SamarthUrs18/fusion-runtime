@@ -38,6 +38,8 @@ class Start:
     stream_sid: str
     call_sid: str
     sample_rate: int = 8000
+    caller: str = ""
+    called: str = ""
     parameters: Dict[str, str] = field(default_factory=dict)
 
 
@@ -62,7 +64,8 @@ async def read_start(websocket, timeout_s: float = START_TIMEOUT_S) -> Start:
             if rate not in RATES:
                 raise NotThisProvider(f"Exotel streams at {', '.join(map(str, RATES))} Hz, not {rate}")
             return Start(stream_sid=start.get("stream_sid") or data.get("stream_sid") or "",
-                         call_sid=start.get("call_sid") or "", sample_rate=rate,
+                         call_sid=start.get("call_sid") or "", sample_rate=rate, caller=str(start.get("from") or ""),
+                         called=str(start.get("to") or ""),
                          parameters={str(k): str(v) for k, v in (start.get("custom_parameters") or {}).items()})
 
     try:
@@ -93,7 +96,8 @@ class ExotelLink(PhoneLink):
     def __init__(self, websocket, start: Start, pipeline_rate: int, reply_rate: int):
         chunk_ms = 200 if start.sample_rate == 8000 else 100  # never under Exotel's 3200-byte minimum
         super().__init__(websocket, start.call_sid, start.stream_sid, line_rate=start.sample_rate, encoding=PCM16,
-                         pipeline_rate=pipeline_rate, reply_rate=reply_rate, frame_ms=chunk_ms)
+                         pipeline_rate=pipeline_rate, reply_rate=reply_rate, frame_ms=chunk_ms,
+                         caller=start.caller, called=start.called)
         self.start = start
 
     def parse(self, data: Dict[str, Any]):

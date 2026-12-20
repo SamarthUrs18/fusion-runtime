@@ -29,6 +29,7 @@ class SpokenReply:
     first_audio_at: Optional[float] = None  # time.monotonic() the first audio went out
     playback_started_at: Optional[float] = None  # when the client reported it started playing
     round: int = 0  # tool rounds: the reply after a tool call is a new round
+    plays_until: Optional[float] = None  # time.monotonic() the audio sent so far can't have finished before
     turn_id: Optional[str] = None  # the turn this replies to (it may still be playing after that turn ended)
 
     def start_sentence(self, text: str) -> int:
@@ -36,8 +37,10 @@ class SpokenReply:
         return len(self.sentences) - 1
 
     def add_audio(self, index: int, seconds: float) -> None:
+        now = time.monotonic()
         if self.first_audio_at is None:
-            self.first_audio_at = time.monotonic()
+            self.first_audio_at = now
+        self.plays_until = max(self.plays_until or now, now) + seconds
         self.sentences[index].audio_s += seconds
 
     def finish_sentence(self, index: int) -> None:

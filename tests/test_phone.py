@@ -78,9 +78,14 @@ class FakeOrchestrator:
     async def shutdown(self):
         pass
 
-    async def run_pipeline(self, audio_stream, system_prompt, on_event=None, barge_in=None, trace=None, tools=()):
+    async def run_pipeline(self, audio_stream, system_prompt, on_event=None, barge_in=None, trace=None, tools=(), call=None):
         heard = 0
+        FakeOrchestrator.calls.append(call)
         async for chunk in audio_stream:
+            if FakeOrchestrator.hangs_up:
+                yield (np.ones(480, dtype=np.int16) * 3000).tobytes()
+                call._ended = True  # what the engine leaves once the agent's last words were heard
+                return
             heard += 1
             FakeOrchestrator.heard.append(chunk)
             if heard == 4:
@@ -95,7 +100,7 @@ def phone(monkeypatch):
     monkeypatch.setenv(twilio.AUTH_TOKEN_ENV, TOKEN)
     monkeypatch.delenv("FUSION_PUBLIC_URL", raising=False)
     monkeypatch.setattr(server, "PipelineOrchestrator", FakeOrchestrator)
-    FakeOrchestrator.heard = []
+    FakeOrchestrator.heard, FakeOrchestrator.calls, FakeOrchestrator.hangs_up = [], [], False
     sink = ListSink()
     with TestClient(server.app, client=("203.0.113.7", 40000)) as client:  # from the internet, like Twilio
         telemetry.add_sink(sink)
@@ -254,9 +259,10 @@ def keyed(monkeypatch):
     monkeypatch.setenv("FUSION_LOG_FORMAT", "off")
     monkeypatch.setenv("FUSION_ACCEPTED_KEYS", f"exotel:{KEY}")
     monkeypatch.setenv(plivo.AUTH_TOKEN_ENV, TOKEN)
+    monkeypatch.setenv(twilio.AUTH_TOKEN_ENV, TOKEN)
     monkeypatch.delenv("FUSION_PUBLIC_URL", raising=False)
     monkeypatch.setattr(server, "PipelineOrchestrator", FakeOrchestrator)
-    FakeOrchestrator.heard = []
+    FakeOrchestrator.heard, FakeOrchestrator.calls, FakeOrchestrator.hangs_up = [], [], False
     sink = ListSink()
     with TestClient(server.app, client=("203.0.113.7", 40000)) as client:
         telemetry.add_sink(sink)
@@ -344,6 +350,79 @@ def test_an_unsigned_plivo_stream_is_refused(keyed):
             "X-Plivo-Signature-V3": "forged", "X-Plivo-Signature-V3-Nonce": "n"}):
         pass
     assert closed.value.code == 1008
+
+
+# ---- who is calling, and hanging up ----------------------------------------------------------------
+
+def seen_by_the_agent(call):
+    return call.via, call.caller, call.called, call.provider_id
+
+
+def twilio_stream(client, caller="+15550100001"):
+    sid = "CA" + "1" * 32
+    _, params, _ = twilio_side.parse_twiml(ring(client, twilio_side.call_parameters(sid, caller, "+15550100999")).text)
+    return sid, params
+
+
+def test_the_agent_is_told_who_is_calling_whichever_provider_it_is(keyed):
+    client, sink = keyed
+    sid, params = twilio_stream(client)
+    with client.websocket_connect("/v1/phone/twilio/stream") as ws:
+        ws.send_text(twilio_side.connected())
+        ws.send_text(twilio_side.start("MZ1", sid, params))
+        ws.send_text(twilio_side.media("MZ1", b"\xff" * 160, 3, 1, 20))
+        ws.receive_text()
+    with client.websocket_connect("/v1/phone/exotel/stream", headers={"Authorization": basic(KEY)}) as ws:
+        ws.send_text(exotel_side.start("MZ2", "CA2", 8000, "09800000001", "08000000999"))
+        ws.send_text(exotel_side.media("MZ2", b"\x01\x00" * 1600, 2, 1, 200))
+        ws.receive_text()
+    client.post("/v1/phone/plivo", data={"CallUUID": "c-9", "From": "15550100003", "To": "15550100999"})
+    client.post("/v1/phone/plivo", data={"CallUUID": "c-9", "From": "someone else", "To": "x"})  # not believed
+    url, nonce = "ws://testserver/v1/phone/plivo/stream", "n-9"
+    with client.websocket_connect("/v1/phone/plivo/stream", headers={
+            "X-Plivo-Signature-V3": plivo_side.sign(TOKEN, url, nonce), "X-Plivo-Signature-V3-Nonce": nonce}) as ws:
+        ws.send_text(plivo_side.start("s-9", "c-9"))
+        ws.send_text(plivo_side.media("s-9", b"\xff" * 160, 2, 1, 20))
+        ws.receive_text()
+    assert [seen_by_the_agent(c) for c in FakeOrchestrator.calls] == [
+        ("twilio", "+15550100001", "+15550100999", sid),
+        ("exotel", "09800000001", "08000000999", "CA2"),
+        ("plivo", "15550100003", "15550100999", "c-9")]
+    assert not any("5550100" in str(e.attrs) or "9800000001" in str(e.attrs) for e in sink.events)  # never logged
+
+
+@pytest.mark.parametrize("caller", ["anonymous", "Restricted", "+266696687", ""])
+def test_a_withheld_number_is_no_number(phone, caller):
+    client, _ = phone
+    sid, params = twilio_stream(client, caller)
+    with client.websocket_connect("/v1/phone/twilio/stream") as ws:
+        ws.send_text(twilio_side.start("MZ1", sid, params))
+        ws.send_text(twilio_side.media("MZ1", b"\xff" * 160, 2, 1, 20))
+        ws.receive_text()
+    assert FakeOrchestrator.calls[0].caller is None and FakeOrchestrator.calls[0].called == "+15550100999"
+
+
+def test_plivos_callers_are_forgotten_when_nobody_connects():
+    answered = plivo.Answered(most=2)
+    for i in range(3):
+        answered.add(f"c-{i}", f"caller {i}", "us")
+    assert answered.take("c-0") == (None, None) and answered.take("c-2") == ("caller 2", "us")
+    assert answered.take("c-2") == (None, None)
+
+
+def test_when_the_agent_ends_the_call_the_line_is_closed(phone):
+    from starlette.websockets import WebSocketDisconnect
+
+    client, sink = phone
+    FakeOrchestrator.hangs_up = True
+    sid, params = twilio_stream(client)
+    with pytest.raises(WebSocketDisconnect) as closed, client.websocket_connect("/v1/phone/twilio/stream") as ws:
+        ws.send_text(twilio_side.start("MZ1", sid, params))
+        ws.send_text(twilio_side.media("MZ1", b"\xff" * 160, 2, 1, 20))
+        while True:
+            ws.receive_text()
+    assert closed.value.code == 1000  # nothing follows in the call's TwiML, so Twilio hangs up
+    assert sink.named("session.end")[0].attrs["reason"] == "agent_ended"
 
 
 async def test_the_end_of_a_reply_goes_out_whole_not_cut():

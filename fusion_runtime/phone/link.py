@@ -24,6 +24,10 @@ from fusion_runtime.phone import mulaw
 from fusion_runtime.transport import Link, Received
 
 MULAW, PCM16 = "mulaw", "pcm16"
+# What providers send as the caller when the number is withheld: words, or (Twilio) those words
+# spelled on a phone's keys
+WITHHELD = {"anonymous", "restricted", "blocked", "private", "unknown", "unavailable", "withheld"}
+WITHHELD_KEYS = {"266696687", "7378742833", "2562533", "8566696", "86282452253"}
 TAIL_S = 0.06  # no more of the reply for this long: it has ended, so its last partial frame goes out
 
 
@@ -36,9 +40,11 @@ class PhoneLink(Link):
     kind = "phone"
 
     def __init__(self, websocket, call_id: str, stream_id: str, *, line_rate: int, encoding: str,
-                 pipeline_rate: int, reply_rate: int, frame_ms: int = 20):
+                 pipeline_rate: int, reply_rate: int, frame_ms: int = 20,
+                 caller: Optional[str] = None, called: Optional[str] = None):
         super().__init__(websocket)
         self.call_id, self.stream_id = call_id, stream_id
+        self.caller, self.called = phone_number(caller), phone_number(called)
         self.line_rate, self.encoding = line_rate, encoding
         self._reply_rate = reply_rate
         self._inbound = StreamingResampler(line_rate, pipeline_rate)
@@ -163,6 +169,14 @@ class PhoneLink(Link):
         if self.encoding == MULAW:
             return mulaw.encode(clipped)
         return clipped.astype("<i2").tobytes()
+
+
+def phone_number(value: Any) -> Optional[str]:
+    """A number as the provider writes it, or None when there is none or the caller withheld it."""
+    text = str(value or "").strip()
+    if text.lower() in WITHHELD or text.lstrip("+") in WITHHELD_KEYS:
+        return None
+    return text or None
 
 
 def number(value, default: int = 0) -> int:

@@ -140,7 +140,8 @@ class TwilioLink(PhoneLink):
 
     def __init__(self, websocket, start: Start, pipeline_rate: int, reply_rate: int):
         super().__init__(websocket, start.call_sid, start.stream_sid, line_rate=PHONE_RATE, encoding=MULAW,
-                         pipeline_rate=pipeline_rate, reply_rate=reply_rate)
+                         pipeline_rate=pipeline_rate, reply_rate=reply_rate,
+                         caller=start.parameters.get("caller"), called=start.parameters.get("called"))
         self.start = start
 
     def parse(self, data: Dict[str, Any]):

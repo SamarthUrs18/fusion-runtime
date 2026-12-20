@@ -3,6 +3,7 @@ from abc import abstractmethod
 from dataclasses import dataclass, field
 from typing import Any, AsyncIterator, Dict, Optional, Sequence, Tuple
 
+from fusion_runtime_core.call import Call
 from fusion_runtime_core.contract.common import ModelRuntime, Request
 
 
@@ -47,6 +48,9 @@ class LLMRequest(Request):
     # The user paused, a reply to `replaces_turn` was started, and they carried on: that turn is
     # withdrawn and this request's last message holds both parts of what they said.
     replaces_turn: Optional[str] = None
+    # The conversation itself: who is calling, and end(). For an agent behind the runtime; a model
+    # is never sent any of it.
+    call: Optional[Call] = None
 
 
 @dataclass
