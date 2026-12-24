@@ -259,6 +259,9 @@ didn't. A tool that ran during a rebuilt turn is gone from the graph's memory, s
 change things safe to run twice. `LangGraphBrain(graph, nodes=["agent"])` speaks only the nodes
 named, for a graph whose router or grader is also a model.
 
+A graph that stops to ask, with `interrupt("Cancel order 104, are you sure?")`, has its question
+spoken, and `interrupt()` returns the caller's answer as text. That needs a checkpointer.
+
 Whether the agent uses its tools is up to its model, and very small ones often don't: in our tests
 Qwen 2.5 0.5B answered without looking anything up. Use a model known for tool calling.
 
@@ -355,8 +358,8 @@ it off.
 
 People read out phone and order numbers a few digits at a time, with a pause between pieces. So
 when the words so far end in a number, the agent waits 1 s instead of half a second before
-answering. If the caller pauses longer and carries on while the agent has started answering, the
-two parts still become one turn: that's decided on the caller's own pause, so a number read out as
+answering (or your `wait_ms`, if that's longer). If the caller carries on within 1.5 s of that, while
+the agent has started answering, the two parts still become one turn: that's decided on the caller's own pause, so a number read out as
 "one zero … four three" reaches your agent as "1-0. 4, 3." in one message.
 
 On a call, people often wait for an "mm-hm" after each piece before going on. The agent can do that:
@@ -393,9 +396,9 @@ turns=Turns(wait_rules=[NumbersReadOut(), SpellingOut()])
 ```
 
 `wait_rules` replaces the defaults, so keep `NumbersReadOut()` in the list if you want it, and pass
-`[]` for none. When more than one rule answers, the longest wait wins, and a turn detector's answer
-comes first. Rules are shared by every call, so they keep no state of their own. A rule that raises
-an error is logged (`turn.wait_rule_failed`) and skipped. Every turn's `turn.end_detected` says
+`[]` for none. When more than one rule answers, the longest wait wins (never less than `wait_ms`), and
+a turn detector's answer comes first. Rules are shared by every call, so they keep no state of their
+own. A rule that raises an error, or answers something that isn't a wait, is logged (`turn.wait_rule_failed`) and skipped. Every turn's `turn.end_detected` says
 which rule set its wait, and `turn.acknowledged` is logged for each acknowledgement.
 
 **Slow speech models.** While someone talks, their words so far are transcribed every second. A model

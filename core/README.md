@@ -174,7 +174,10 @@ A compiled LangGraph graph needs no function: `BrainLLM(graph)`. Only the words 
 spoken (not tool calls or results), a graph with a checkpointer gets one thread per conversation,
 and when the user talks over a reply, cuts in mid-run or carries on after a pause, the turn is
 rebuilt from the checkpoint before it with what was really said and heard.
-`BrainLLM(LangGraphBrain(graph, nodes=["agent"]))` speaks only the nodes named.
+`BrainLLM(LangGraphBrain(graph, nodes=["agent"]))` speaks only the nodes named. A graph that stops to
+ask, with `interrupt("Cancel order 104, are you sure?")`, has its question spoken, and `interrupt()`
+returns what the user answers, as text. The greeting and `instructions` reach the graph as a system
+message at the start of the conversation.
 
 **What the user heard.** `messages` holds only what they heard of earlier replies. A reply they
 talked over has `cut_off=True`, so an agent with its own history can tell; a model is never sent
@@ -198,8 +201,9 @@ engine has handed over all its audio. For talking over that part to stop it, the
 know it's still playing: report it with `barge_in.set_playing(True / False)`. On an
 `{"type": "interrupted"}` event, drop the audio you haven't played yet.
 
-**When a turn fails.** If your brain (or the model) raises, that turn is reported as an
-`{"type": "error", "conversation_continues": true, ...}` event, nothing is said for it, and the
+**When a turn fails.** If your brain (or the model) raises, the user's words can't be transcribed (a
+failed request is tried again first), or the reply can't be made into speech, that turn is reported as an
+`{"type": "error", "conversation_continues": true, ...}` event, the rest of its reply isn't said, and the
 engine keeps listening: the user can just ask again. After `TurnSettings.max_failed_turns` (3)
 failures in a row, run_pipeline raises the last one.
 
@@ -256,7 +260,7 @@ engine = VoiceEngine(stt=FunctionSTT(transcribe), llm=BrainLLM(brain),
 ```
 
 A plain `def` works too and runs on a worker thread. Text-to-speech can return all the audio at
-once or yield it in pieces; either way it's sent on 100 ms at a time, so talking over the agent
+once or yield it in pieces of any size; either way it's sent on 100 ms at a time, so talking over the agent
 stops it quickly. A function that raises fails only that request, and the conversation goes on.
 `transcribe` may take `language=`, and `synthesize` may take `voice=` and `speed=`.
 
