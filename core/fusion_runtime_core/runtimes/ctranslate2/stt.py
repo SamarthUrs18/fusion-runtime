@@ -51,17 +51,23 @@ DEFAULT_NO_SPEECH_THRESHOLD = 0.6
 # On audio cut in the middle of a word, which is what following someone as they talk gives it,
 # Whisper sometimes repeats itself until it runs out of room, then tries again at up to five higher
 # temperatures: 3 s of speech took Whisper small 20 s instead of 1.2 s (19 Dec 2026). So it gets
-# room for what could have been said and no more, and one more try. The densest language measured,
-# Kannada spoken fast, needs about 27 tokens a second.
+# room for what could have been said and no more, and one more try.
+#
+# How many tokens that is depends on the script, as Whisper spells some of them out byte by byte.
+# Counted with its tokenizer at 7 syllables a second, which is fast: English 7, Hindi 15, Armenian
+# and Sinhala 23, Bengali 25, but Gujarati 44, Lao 45, Burmese 70 and Tibetan 82.
 TOKENS_PER_S = 30
+DENSE_TOKENS_PER_S = 90
+DENSE_LANGUAGES = frozenset(("as", "bn", "bo", "gu", "ka", "km", "kn", "lo", "ml", "my", "pa", "te"))
 EXTRA_TOKENS = 32
 MOST_TOKENS = 200  # above this, Whisper's own limit does
 DEFAULT_TEMPERATURES = (0.0, 0.4)
 
 
-def _token_limit(audio_bytes: int) -> Optional[int]:
+def _token_limit(audio_bytes: int, language: Optional[str] = None) -> Optional[int]:
     """The most tokens this much speech can need, or None where Whisper's own limit is close enough."""
-    limit = EXTRA_TOKENS + int(TOKENS_PER_S * audio_bytes / 2 / WHISPER_SAMPLE_RATE)
+    per_s = DENSE_TOKENS_PER_S if (language or "").split("-")[0].lower() in DENSE_LANGUAGES else TOKENS_PER_S
+    limit = EXTRA_TOKENS + int(per_s * audio_bytes / 2 / WHISPER_SAMPLE_RATE)
     return limit if limit <= MOST_TOKENS else None
 
 
@@ -153,6 +159,7 @@ class CTranslate2STT(STTRuntime):
 
         audio = np.frombuffer(pcm, dtype=np.int16).astype(np.float32) / 32768.0
         options = self.spec.options
+        limit = _token_limit(len(pcm), language)
         segments, info = self.model.transcribe(
             audio,
             language=language,
@@ -160,17 +167,23 @@ class CTranslate2STT(STTRuntime):
             vad_filter=options.get("vad_filter", True),
             condition_on_previous_text=False,  # each call is one self-contained window
             initial_prompt=prompt,
-            max_new_tokens=_token_limit(len(pcm)),
+            max_new_tokens=limit,
             temperature=list(options.get("temperatures") or DEFAULT_TEMPERATURES),
         )
         threshold = options.get("no_speech_threshold", DEFAULT_NO_SPEECH_THRESHOLD)
         kept, dropped = [], []
+        tokens = 0
         for segment in segments:
+            tokens += len(getattr(segment, "tokens", None) or ())
             score = getattr(segment, "no_speech_prob", None)
             if threshold is not None and score is not None and score > threshold:
                 dropped.append((segment.text, score))
             else:
                 kept.append(segment.text)
+        if (language is None and limit is not None and tokens >= 0.9 * limit
+                and getattr(info, "language", None) in DENSE_LANGUAGES):
+            # The language was only known afterwards, and it needs more room than it was given
+            return self._transcribe_sync(pcm, info.language, prompt)
         return " ".join(kept), info, dropped
 
     def _transcribe_batch_sync(self, items: Sequence[tuple]) -> List[tuple]:
@@ -211,7 +224,9 @@ class CTranslate2STT(STTRuntime):
             tokenizers.append(tokenizer)
             prompts.append(model.get_prompt(tokenizer, previous, without_timestamps=True))
 
-        limit = _token_limit(max(len(pcm) for pcm, _, _ in items))  # one limit for the batch: its longest clip's
+        # One limit for the batch: the most any of its clips needs (None: Whisper's own)
+        limits = [_token_limit(len(pcm), language) for (pcm, _, _), language in zip(items, languages, strict=True)]
+        limit = None if None in limits else max(limits)
         results = model.model.generate(
             encoder_output, prompts,
             beam_size=options.get("beam_size", 1),

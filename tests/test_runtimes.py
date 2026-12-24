@@ -168,17 +168,42 @@ async def test_whisper_gets_room_for_what_could_have_been_said_and_one_retry():
     """On words cut in half it can repeat itself until it runs out of room: 20 s for 3 s of speech."""
     from fusion_runtime.runtimes.ctranslate2.stt import CTranslate2STT
 
-    async def options_for(seconds, **options):
+    async def options_for(seconds, language=None, **options):
         stt = CTranslate2STT(ModelSpec(stage="stt", runtime="ctranslate2", model="whisper", options=options))
         stt.model = _WhisperWithGuesses([_Segment(" Hello.", 0.01)])
-        await stt.transcribe([STTRequest(audio=b"\x01\x00" * int(16000 * seconds))])
+        await stt.transcribe([STTRequest(audio=b"\x01\x00" * int(16000 * seconds), language=language)])
         return stt.model.options
 
     short = await options_for(3)
     assert short["max_new_tokens"] == 122 and short["temperature"] == [0.0, 0.4]
-    assert short["max_new_tokens"] > 3 * 27.5  # Kannada spoken fast, the densest language measured
+    assert (await options_for(3, "hi-IN"))["max_new_tokens"] == 122
+    # Whisper writes some scripts almost byte by byte: Burmese takes 70 tokens a second spoken fast
+    assert (await options_for(1.5, "my"))["max_new_tokens"] > 1.5 * 70
+    assert (await options_for(4.3, "my"))["max_new_tokens"] is None
     assert (await options_for(20))["max_new_tokens"] is None  # Whisper's own limit is tighter
     assert (await options_for(3, temperatures=[0.0]))["temperature"] == [0.0]
+
+
+async def test_a_dense_language_whisper_detects_itself_gets_the_room_it_needs():
+    """With no language set, it's known only after the first pass, which was cut short."""
+    from fusion_runtime.runtimes.ctranslate2.stt import CTranslate2STT
+
+    calls = []
+
+    class Whisper:
+        def transcribe(self, audio, **options):
+            calls.append((options["language"], options["max_new_tokens"]))
+            info = type("Info", (), {"language": "gu", "language_probability": 0.9})()
+            whole = options["max_new_tokens"] is None
+            segment = _Segment(" whole" if whole else " who", 0.01)
+            segment.tokens = list(range(150 if whole else options["max_new_tokens"]))
+            return iter([segment]), info
+
+    stt = CTranslate2STT(ModelSpec(stage="stt", runtime="ctranslate2", model="whisper", options={}))
+    stt.model = Whisper()
+    [result] = await stt.transcribe([STTRequest(audio=b"\x01\x00" * 16000 * 3)])
+    assert result.text.strip() == "whole" and result.language == "gu"
+    assert calls == [(None, 122), ("gu", None)]
 
 
 async def _transcribe(segments, **options):
