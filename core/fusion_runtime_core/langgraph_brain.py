@@ -12,7 +12,16 @@ Anything tagged `nostream` isn't spoken either, as in LangGraph's own streaming.
 
 Memory. A graph compiled with a checkpointer keeps the conversation itself: each call is one
 thread (`thread_id` = the call's session id) and each turn sends only what the user just said.
-A graph without one gets the whole conversation on every turn, as the engine keeps it.
+A graph without one gets the whole conversation on every turn, as the engine keeps it. Either way
+the graph is told, in a system message at the start, the instructions the voice was given and the
+greeting the caller has already heard.
+
+Questions. A graph that stops to ask (`interrupt("Cancel order 104, are you sure?")`, which needs a
+checkpointer) has its question spoken, and the caller's next words, as text, are what `interrupt()`
+returns. The question is text, or a dict with it under "question", "message", "prompt", "text" or
+"description". If the caller's answer is withdrawn (they paused, then carried on), LangGraph can't
+take a second answer to the same question, so the exchange is given to the graph as messages instead
+and it decides again.
 
 A voice call can undo a turn in ways a chat can't, and a graph with memory has to follow, or the
 agent acts on words nobody heard:
@@ -30,7 +39,7 @@ keeps every call's thread until the process ends; a server should use a persiste
 import itertools
 from collections import OrderedDict
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Optional, Sequence
+from typing import Any, AsyncIterator, Dict, List, Optional, Sequence, Tuple
 
 from fusion_runtime_core.brain import BrainTurn
 from fusion_runtime_core.contract import Message
@@ -45,13 +54,24 @@ def is_langgraph(obj: Any) -> bool:
 
 
 @dataclass
+class _Before:
+    """Where a turn started, to go back to if it's undone."""
+
+    config: Dict[str, Any]  # the checkpoint
+    said: List[Message] = field(default_factory=list)  # and what was said since it (a question being answered)
+
+
+@dataclass
 class _Call:
     """What one call's thread looked like, to undo its last turn."""
 
     thread_id: str
-    before_turn: Dict[str, Any] = field(default_factory=dict)  # turn id -> checkpoint config before it
-    finished: bool = True  # the last turn's stream ran to its end
+    before_turn: Dict[str, _Before] = field(default_factory=dict)  # by turn id
     last_turn: Optional[str] = None
+    finished: bool = True  # the last turn's stream ran to its end
+    spoke: bool = False  # and it had something to say
+    question: Optional[str] = None  # the id of the interrupt() it ended on, waiting for an answer
+    last_reply: Optional[Message] = None  # the newest reply in the conversation when it was asked
     restarts: int = 0
 
 
@@ -86,9 +106,11 @@ class LangGraphBrain:
             return
 
         call = self._call(turn.session_id)
-        run_config = await self._prepare(call, messages, turn)
-        call.last_turn, call.finished = turn.turn_id, False
-        async for text in self._stream({self.messages_key: _as_dicts(messages[-1:])}, run_config):
+        run_input, run_config = await self._prepare(call, messages, turn)
+        call.last_turn, call.finished, call.spoke, call.question = turn.turn_id, False, False, None
+        call.last_reply = _last_reply(messages)
+        async for text in self._stream(run_input, run_config, call):
+            call.spoke = True
             yield text
         call.finished = True
 
@@ -104,80 +126,117 @@ class LangGraphBrain:
         self._calls.move_to_end(key)
         return call
 
-    async def _prepare(self, call: _Call, messages: List[Message], turn: BrainTurn) -> Dict[str, Any]:
-        """The config to run this turn with, after making the thread match what was really said."""
-        thread = self._config(call.thread_id)
-        if turn.replaces is not None and turn.replaces in call.before_turn:
+    async def _prepare(self, call: _Call, messages: List[Message], turn: BrainTurn) -> Tuple[Any, Dict[str, Any]]:
+        """What to run this turn with (input, config), after making the thread match what was really said."""
+        withdrawn = call.before_turn.get(turn.replaces) if turn.replaces is not None else None
+        if withdrawn is not None:
             # The user carried on: the withdrawn turn goes, and this one starts where it started.
-            base = call.before_turn[turn.replaces]
             self._emit("brain.turn_replaced", turn, replaces=turn.replaces)
-            return self._remember(call, turn, await self._rebuild(call, base, []))
+            return self._start(call, turn, messages, await self._rebuild(call, withdrawn, [], messages))
 
-        state = await self.graph.aget_state(thread)
+        state = await self.graph.aget_state(self._config(call.thread_id))
+        before = call.before_turn.get(call.last_turn)
+        # The last turn's words and the part of its reply they heard. A turn that failed, or that
+        # nobody heard, left none: the newest reply is then still the one from the turn before it.
+        heard = _last_exchange(messages) if _last_reply(messages) is not call.last_reply else []
         reason = None
-        if call.last_turn is not None:
+        if before is not None:
+            if call.question is not None and heard:
+                self._emit("brain.question_answered", turn, asked_in=call.last_turn)
+                self._remember(call, turn, _Before(before.config, [*before.said, *heard]))
+                from langgraph.types import Command
+
+                return Command(resume={call.question: messages[-1].content}), self._merged(state.config)
             if state.next:
                 reason = "stopped mid-run"  # cut in while the graph was working
             elif not call.finished:
                 reason = "reply not finished"
-            elif len(messages) < 3 or messages[-2].role != "assistant":
+            elif call.spoke and not heard:
                 reason = "reply not heard"  # nothing was said back: the user's words carried on
-            elif messages[-2].cut_off:
+            elif heard and heard[-1].cut_off:
                 reason = "reply cut off"
         if reason is None:
-            return self._remember(call, turn, state.config if _checkpoint_of(state.config) else thread)
+            return self._start(call, turn, messages, state.config if _checkpoint_of(state.config)
+                               else self._config(call.thread_id))
         # Rebuild the last turn from the checkpoint before it, as it was said and heard.
-        heard = messages[-3:-1] if len(messages) >= 3 and messages[-2].role == "assistant" and \
-            messages[-3].role == "user" else []
         self._emit("brain.turn_rebuilt", turn, reason=reason, rebuilt_turn=call.last_turn,
                    heard_chars=len(heard[-1].content) if heard else 0)
-        base = call.before_turn.get(call.last_turn)
-        return self._remember(call, turn, await self._rebuild(call, base, heard, messages))
+        return self._start(call, turn, messages, await self._rebuild(call, before, heard, messages))
 
-    async def _rebuild(self, call: _Call, base: Optional[Dict[str, Any]], said: List[Message],
-                       messages: Optional[List[Message]] = None) -> Dict[str, Any]:
-        """A checkpoint holding the thread as it was at `base`, plus `said`. Without a checkpoint
-        to go back to (the call's first turn), the call moves to a new thread holding everything
-        said before this turn."""
-        if base is None or not _checkpoint_of(base):
+    def _start(self, call: _Call, turn: BrainTurn, messages: List[Message],
+               config: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
+        """Run the user's new words from `config`. On an empty thread the system message goes first."""
+        self._remember(call, turn, _Before(config))
+        new = messages[-1:] if _checkpoint_of(config) else [*_system(messages), *messages[-1:]]
+        return {self.messages_key: _as_dicts(new)}, self._merged(config)
+
+    async def _rebuild(self, call: _Call, before: _Before, heard: List[Message],
+                       messages: List[Message]) -> Dict[str, Any]:
+        """A checkpoint holding the thread as it was before a turn, plus what was `heard` of it. Without
+        a checkpoint to go back to (the call's first turn), the call moves to a new thread holding
+        everything said before this turn."""
+        base, said = before.config, [*before.said, *heard]
+        if not _checkpoint_of(base):
             call.restarts += 1
             call.thread_id = f"{call.thread_id.split('#')[0]}#{call.restarts}"
             base = self._config(call.thread_id)
-            said = [m for m in (messages or [])[:-1] if m.role in ("user", "assistant")] if messages else said
+            said = [m for m in messages[:-1] if m.role in ("user", "assistant")]
+            if said:
+                said = [*_system(messages), *said]
         if not said:
             return base
         update = {self.messages_key: _as_dicts(said)}
         try:
-            return await self.graph.aupdate_state(base, update)
+            return await self.graph.aupdate_state(self._merged(base), update)
         except Exception:  # a graph where it's ambiguous which node wrote it: record it as input
-            return await self.graph.aupdate_state(base, update, as_node="__start__")
+            return await self.graph.aupdate_state(self._merged(base), update, as_node="__start__")
 
-    def _remember(self, call: _Call, turn: BrainTurn, config: Dict[str, Any]) -> Dict[str, Any]:
-        call.before_turn[turn.turn_id] = config
+    def _remember(self, call: _Call, turn: BrainTurn, before: _Before) -> None:
+        call.before_turn[turn.turn_id] = before
         for old in itertools.islice(list(call.before_turn), max(0, len(call.before_turn) - 4)):
             del call.before_turn[old]  # only the last few turns can still be undone
-        return config
 
     # ---- running the graph ----
 
     def _config(self, thread_id: Optional[str]) -> Dict[str, Any]:
-        config = dict(self.config)
-        if thread_id is not None:
-            config["configurable"] = {**self.config.get("configurable", {}), "thread_id": thread_id}
-        return config
+        return self._merged({"configurable": {"thread_id": thread_id}} if thread_id is not None else {})
 
-    async def _stream(self, run_input: Dict[str, Any], config: Dict[str, Any]) -> AsyncIterator[str]:
-        stream = self.graph.astream(run_input, config, stream_mode="messages", subgraphs=True)
+    def _merged(self, config: Dict[str, Any]) -> Dict[str, Any]:
+        """The developer's config with this thread (and checkpoint) in it. A checkpoint's own config
+        holds nothing else, so without this their settings were gone after the first turn."""
+        merged = {**self.config, **{k: v for k, v in config.items() if k != "configurable"}}
+        configurable = {**(self.config.get("configurable") or {}), **(config.get("configurable") or {})}
+        if configurable:
+            merged["configurable"] = configurable
+        return merged
+
+    async def _stream(self, run_input: Any, config: Dict[str, Any], call: Optional[_Call] = None) -> AsyncIterator[str]:
+        stream = self.graph.astream(run_input, config, stream_mode=["messages", "updates"], subgraphs=True)
+        question = None
+        spoke = False
         try:
-            async for item in stream:
-                chunk, metadata = _message_event(item)
-                text = self._spoken(chunk, metadata)
+            async for namespace, mode, data in stream:
+                if mode == "updates":
+                    # A graph inside this one reports its question too: this graph's own is the one to answer
+                    if not namespace and isinstance(data, dict) and data.get("__interrupt__") and question is None:
+                        question = data["__interrupt__"][0]  # one at a time: the next is asked after this answer
+                    continue
+                text = self._spoken(*data)
                 if text:
+                    spoke = True
                     yield text
         finally:
             await stream.aclose()  # the user cut in: the run stops here too
+        if question is not None:
+            if call is None:
+                raise RuntimeError("the graph called interrupt(), which needs memory to wait for the answer: "
+                                   "compile it with a checkpointer, graph.compile(checkpointer=...)")
+            text = _question_text(question.value)
+            call.question = question.id
+            yield f" {text}" if spoke else text
 
-    def _spoken(self, chunk: Any, metadata: Dict[str, Any]) -> str:
+    def _spoken(self, chunk: Any, metadata: Any) -> str:
+        metadata = metadata if isinstance(metadata, dict) else {}
         if getattr(chunk, "type", None) not in ("ai", "AIMessageChunk"):
             return ""  # the user's words, tool results, system notes
         tags = metadata.get("tags") or ()
@@ -191,12 +250,33 @@ class LangGraphBrain:
         telemetry.emit(name, level="info", stage="llm", session_id=turn.session_id, turn_id=turn.turn_id, **fields)
 
 
-def _message_event(item: Any) -> tuple:
-    """(message chunk, metadata) from a "messages" stream item, with or without subgraph namespaces."""
-    if isinstance(item, tuple) and len(item) == 2 and isinstance(item[0], tuple) and isinstance(item[1], tuple):
-        item = item[1]  # (namespace, (chunk, metadata)) when subgraphs=True
-    chunk, metadata = item
-    return chunk, metadata if isinstance(metadata, dict) else {}
+def _last_reply(messages: Sequence[Message]) -> Optional[Message]:
+    """The assistant message just before the user's new words, if there is one."""
+    return messages[-2] if len(messages) >= 2 and messages[-2].role == "assistant" else None
+
+
+def _last_exchange(messages: Sequence[Message]) -> List[Message]:
+    """That reply and what the user said to get it."""
+    if len(messages) >= 3 and messages[-2].role == "assistant" and messages[-3].role == "user":
+        return list(messages[-3:-1])
+    return []
+
+
+def _system(messages: Sequence[Message]) -> List[Message]:
+    return [m for m in messages[:1] if m.role == "system"]
+
+
+def _question_text(value: Any) -> str:
+    """What to say for interrupt(value)."""
+    if isinstance(value, (list, tuple)) and value:
+        value = value[0]
+    if isinstance(value, dict):
+        value = next((value[key] for key in ("question", "message", "prompt", "text", "description")
+                      if isinstance(value.get(key), str)), value)
+    if isinstance(value, str) and value.strip():
+        return value.strip()
+    raise RuntimeError(f"the graph called interrupt() with a {type(value).__name__} that has no question to say: "
+                       'use interrupt("Cancel order 104, are you sure?") or interrupt({"question": "..."})')
 
 
 def _text_of(content: Any) -> str:

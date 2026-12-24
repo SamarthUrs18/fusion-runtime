@@ -260,3 +260,192 @@ def test_options_are_checked():
         LangGraphBrain(graph, nodes="agent")
     with pytest.raises(TypeError, match="RunnableConfig"):
         LangGraphBrain(graph, config="x")
+
+
+SYSTEM = Message(role="system", content='You have already said: "Is this about an order or a return?"')
+
+
+async def turn(brain, messages, turn_id, **kwargs):
+    """reply(), with the messages exactly as the engine gives them: a system message, and the same
+    Message objects from one turn to the next."""
+    pieces = []
+    async for piece in brain(messages, BrainTurn("call-1", turn_id, kwargs.get("replaces"))):
+        pieces.append(piece)
+    return "".join(pieces)
+
+
+async def test_the_developers_config_reaches_every_turn():
+    seen = []
+
+    async def agent(state, config):
+        seen.append((config["configurable"].get("user_id"), config["metadata"].get("team"), config["recursion_limit"]))
+        return {"messages": [AIMessage(content="Okay.")]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("agent", agent)
+    graph.add_edge(START, "agent")
+    graph.add_edge("agent", END)
+    brain = LangGraphBrain(graph.compile(checkpointer=InMemorySaver()),
+                           config={"recursion_limit": 7, "metadata": {"team": "shop"}, "configurable": {"user_id": "u1"}})
+    await reply(brain, [user("One")], "t1")
+    await reply(brain, [user("One"), said("Okay."), user("Two")], "t2")
+    await reply(brain, [user("One"), said("Okay."), user("Two"), said("Ok", cut_off=True), user("Three")], "t3")  # rebuilt
+    assert seen == [("u1", "shop", 7)] * 3
+
+
+async def test_a_graph_with_memory_is_told_the_instructions_and_greeting_once():
+    llm = model("Which order?", "Thanks.", "Bye.")
+    brain = LangGraphBrain(chat_graph(llm, InMemorySaver()))
+    first, answer = user("The first one"), said("Which order?")
+    await turn(brain, [SYSTEM, first], "t1")
+    await turn(brain, [SYSTEM, first, answer, user("104")], "t2")
+    assert llm.seen[0] == [("system", SYSTEM.content), ("human", "The first one")]
+    assert llm.seen[1] == [*llm.seen[0], ("ai", "Which order?"), ("human", "104")]
+
+
+async def test_the_greeting_survives_undoing_the_first_turn():
+    llm = model("Hm?", "Order 104.", "Sure.")
+    brain = LangGraphBrain(chat_graph(llm, InMemorySaver()))
+    await turn(brain, [SYSTEM, user("My order")], "t1")
+    await turn(brain, [SYSTEM, user("My order is 104")], "t2", replaces="t1")
+    assert llm.seen[1] == [("system", SYSTEM.content), ("human", "My order is 104")]
+    await turn(brain, [SYSTEM, user("My order is 104"), said("Order", cut_off=True), user("Wait")], "t3")
+    assert llm.seen[2] == [("system", SYSTEM.content), ("human", "My order is 104"), ("ai", "Order"), ("human", "Wait")]
+
+
+async def test_a_failed_turn_leaves_the_one_before_it_as_it_was():
+    """The graph saw the exchange before the failed turn twice."""
+    seen = []
+
+    async def agent(state):
+        seen.append([m.content for m in state["messages"]])
+        if len(seen) == 3:
+            raise RuntimeError("503")
+        return {"messages": [AIMessage(content=f"r{len(seen)}")]}
+
+    graph = StateGraph(MessagesState)
+    graph.add_node("agent", agent)
+    graph.add_edge(START, "agent")
+    graph.add_edge("agent", END)
+    brain = LangGraphBrain(graph.compile(checkpointer=InMemorySaver()))
+    history = [Message(role="system", content=""), user("u1")]
+    await turn(brain, history, "t1")
+    history = [*history, said("r1"), user("u2")]
+    await turn(brain, history, "t2")
+    history = [*history, said("r2")]
+    with pytest.raises(RuntimeError):
+        await turn(brain, [*history, user("u3")], "t3")
+    assert await turn(brain, [*history, user("u4")], "t4") == "r4"
+    assert seen[-1] == ["u1", "r1", "u2", "r2", "u4"]
+
+
+async def test_a_turn_that_said_nothing_is_still_remembered():
+    """A graph may answer with an action and no words: there's nothing to hear, so nothing is undone."""
+    llm = model("", "Yes.")
+    brain = LangGraphBrain(chat_graph(llm, InMemorySaver()))
+    await reply(brain, [user("Note this down")], "t1")
+    await reply(brain, [user("Done?")], "t2")
+    assert llm.seen[1] == [("human", "Note this down"), ("ai", ""), ("human", "Done?")]
+
+
+# ---- graphs that stop to ask -------------------------------------------------------------------
+
+def approval_graph(checkpointer, question="Cancel order 104, are you sure?", nested=False):
+    from langgraph.types import interrupt
+
+    cancelled = []
+
+    async def approve(state):
+        answer = interrupt(question)
+        if answer == "yes":
+            cancelled.append(answer)
+        return {"messages": [AIMessage(content=f"You said {answer}.")]}
+
+    def one(node, saver):
+        graph = StateGraph(MessagesState)
+        graph.add_node("approve", node)
+        graph.add_edge(START, "approve")
+        graph.add_edge("approve", END)
+        return graph.compile(checkpointer=saver)
+
+    return (one(one(approve, None), checkpointer) if nested else one(approve, checkpointer)), cancelled
+
+
+@pytest.mark.parametrize("nested", [False, True])
+async def test_a_question_is_spoken_and_the_answer_reaches_the_graph(nested):
+    graph, cancelled = approval_graph(InMemorySaver(), nested=nested)
+    brain = LangGraphBrain(graph)
+    asked = await reply(brain, [user("Cancel my order")], "t1")
+    assert asked == "Cancel order 104, are you sure?" and cancelled == []
+    history = [user("Cancel my order"), said(asked)]
+    assert await reply(brain, [*history, user("yes")], "t2") == "You said yes."
+    assert cancelled == ["yes"]
+    history += [user("yes"), said("You said yes.")]
+    assert await reply(brain, [*history, user("And 105")], "t3") == asked, "the next turn starts the graph again"
+
+
+async def test_a_question_cut_in_on_is_still_answered():
+    graph, cancelled = approval_graph(InMemorySaver())
+    brain = LangGraphBrain(graph)
+    await reply(brain, [user("Cancel my order")], "t1")
+    answer = await reply(brain, [user("Cancel my order"), said("Cancel order 104,", cut_off=True), user("yes")], "t2")
+    assert answer == "You said yes." and cancelled == ["yes"]
+
+
+async def test_a_question_nobody_heard_is_not_answered_by_the_next_words():
+    graph, cancelled = approval_graph(InMemorySaver())
+    brain = LangGraphBrain(graph)
+    await reply(brain, [user("Cancel my order")], "t1")
+    assert await reply(brain, [user("Cancel my order yes")], "t2") == "Cancel order 104, are you sure?"
+    assert cancelled == []
+
+
+async def test_an_answer_carried_on_is_never_taken_as_it_first_was():
+    """"no" ... "problem, yes": LangGraph keeps the first answer to a question, so it's asked again,
+    with the exchange so far in the conversation."""
+    graph, cancelled = approval_graph(InMemorySaver())
+    brain = LangGraphBrain(graph)
+    question = await reply(brain, [user("Cancel my order")], "t1")
+    history = [user("Cancel my order"), said(question)]
+    await reply(brain, [*history, user("yes")], "t2")
+    again = await reply(brain, [*history, user("yes but not the second one")], "t3", replaces="t2")
+    assert again == question
+    messages, pending = await thread_messages(brain)
+    assert pending and messages == [("human", "Cancel my order"), ("ai", question), ("human", "yes but not the second one")]
+
+
+async def test_two_questions_at_once_are_asked_one_after_the_other():
+    from langgraph.types import interrupt
+
+    def asks(question):
+        async def node(state):
+            return {"messages": [AIMessage(content=f"{question} {interrupt(question)}.")]}
+        return node
+
+    graph = StateGraph(MessagesState)
+    for name, question in (("a", "Size?"), ("b", "Colour?")):
+        graph.add_node(name, asks(question))
+        graph.add_edge(START, name)
+        graph.add_edge(name, END)
+    brain = LangGraphBrain(graph.compile(checkpointer=InMemorySaver()))
+    first = await reply(brain, [user("A shirt")], "t1")
+    history = [user("A shirt"), said(first)]
+    second = await reply(brain, [*history, user("one")], "t2")
+    assert "Size?" in first + second and "Colour?" in first + second
+    history += [user("one"), said(second)]
+    await reply(brain, [*history, user("two")], "t3")
+    messages, pending = await thread_messages(brain)
+    assert not pending
+    assert {m for m in messages if m[0] == "ai"} == {("ai", f"{first} one."), ("ai", f"{second.split('. ')[-1].strip()} two.")}
+
+
+async def test_questions_that_cant_be_asked_say_why():
+    for question, spoken in (({"question": "Sure?"}, "Sure?"), ([{"description": "Approve?"}], "Approve?")):
+        graph, _ = approval_graph(InMemorySaver(), question=question)
+        assert await reply(LangGraphBrain(graph), [user("Hi")], "t1") == spoken
+    graph, _ = approval_graph(InMemorySaver(), question={"tool": "cancel", "id": 104})
+    with pytest.raises(RuntimeError, match="no question to say"):
+        await reply(LangGraphBrain(graph), [user("Hi")], "t1")
+    graph, _ = approval_graph(None)
+    with pytest.raises(RuntimeError, match="checkpointer"):
+        await reply(LangGraphBrain(graph), [user("Hi")], "t1")
