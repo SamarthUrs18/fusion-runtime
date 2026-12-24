@@ -142,6 +142,10 @@ def test_a_handler_gets_the_event_only_if_it_needs_one():
     assert not _wants_event(Speaker().stop)  # the event must not land in ignore_errors
     assert _wants_event(Speaker().heard)
     assert _wants_event(lambda event=None: None)
+    assert _wants_event(lambda e=None: None)
+    assert _wants_event(print) and _wants_event(lambda *args: None)  # on("transcript", print) printed blank lines
+    speaker = Speaker()
+    assert not _wants_event(lambda s=speaker: s.flush())  # nor in place of what a lambda holds on to
 
 
 def test_mistakes_are_caught_when_the_voice_is_made():

@@ -14,7 +14,7 @@
 Plain functions work too (`def transcribe(pcm16): ...`): they run in a worker thread, so a slow
 one never holds up other conversations. Speech-to-text may take a `language` argument, and return
 a `Transcript` instead of the text. Text-to-speech may return all the audio at once (bytes), or
-yield it in pieces; long audio is sent on in 100 ms pieces either way, so talking over the agent
+yield it in pieces of any size; long audio is sent on in 100 ms pieces either way, so talking over the agent
 stops it within 100 ms. A function that raises fails that one request: the engine reports it, and
 the conversation goes on.
 """
@@ -136,13 +136,16 @@ class FunctionTTS(TTSRuntime):
         kwargs = {option: getattr(request, option) for option in self._options}
         rate = self._capabilities.sample_rate
         piece = max(2, int(rate * PIECE_S) * 2)
+        carry = b""  # half a sample: a network stream is cut anywhere, and a sample is two bytes
         try:
             async for pcm in self._audio(request.text, kwargs):
                 if isinstance(pcm, AudioChunk):
                     pcm = pcm.pcm  # its own rate is ignored: one rate per runtime, given above
                 if not isinstance(pcm, (bytes, bytearray, memoryview)):
                     raise RuntimeFailure(f"{self.name} gave {type(pcm).__name__}; give 16-bit mono PCM bytes")
-                pcm = bytes(pcm)
+                pcm = carry + bytes(pcm)
+                whole = len(pcm) - len(pcm) % 2
+                pcm, carry = pcm[:whole], pcm[whole:]
                 for start in range(0, len(pcm), piece):
                     request.cancel.raise_if_cancelled()
                     yield AudioChunk(pcm=pcm[start:start + piece], sample_rate=rate)

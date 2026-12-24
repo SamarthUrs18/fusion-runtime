@@ -191,3 +191,19 @@ async def test_a_spoken_turn_through_your_own_speech_functions():
         await engine.shutdown()
     assert heard == ["hello there"]
     assert len(audio) > 0, "the reply was spoken"
+
+
+@pytest.mark.parametrize("sizes", [(999, 1001), (1, 1, 1, 1997), (4801, 4799, 3)])
+async def test_pieces_cut_in_the_middle_of_a_sample_are_put_back_together(sizes):
+    """A network stream is cut anywhere: an odd-sized piece crashed the resampler, or sent noise."""
+    sound = bytes(i % 251 for i in range(sum(sizes)))
+
+    async def synthesize(text):
+        at = 0
+        for size in sizes:
+            yield sound[at:at + size]
+            at += size
+
+    chunks = await _speak(FunctionTTS(synthesize, sample_rate=22050))
+    assert all(len(c.pcm) % 2 == 0 and c.pcm for c in chunks)
+    assert b"".join(c.pcm for c in chunks) == sound[:len(sound) // 2 * 2]

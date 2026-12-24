@@ -35,7 +35,7 @@ from fusion_runtime_core.config import EngineSettings
 from fusion_runtime_core.contract.llm import LLMRuntime
 from fusion_runtime_core.contract.stt import STTRuntime, TranscribePace
 from fusion_runtime_core.contract.tts import TTSRuntime
-from fusion_runtime_core.contract.turn import TurnDetector, WaitRule
+from fusion_runtime_core.contract.turn import TurnDetector, WaitRule, check_wait_rules
 from fusion_runtime_core.engine.barge_in import BargeInState
 from fusion_runtime_core.engine.orchestrator import VoiceEngine
 from fusion_runtime_core.telemetry import describe_error, telemetry
@@ -70,14 +70,19 @@ class _PlaybackEstimate:
 
 
 def _wants_event(handler: Callable) -> bool:
-    """Whether to call handler(event) or handler(): only a handler with a parameter it can't do
-    without (or one named `event`) gets it, so `speaker.flush` works as it is."""
+    """Whether to call handler(event) or handler(): it gets the event if it can take one, so `print`
+    and `lambda *args` do. Not in place of a setting of its own, though: `speaker.flush(wait=False)`
+    and `lambda s=speaker: s.flush()` are called as they are."""
     try:
-        parameters = inspect.signature(handler).parameters.values()
+        parameters = list(inspect.signature(handler).parameters.values())
     except (TypeError, ValueError):
         return True
-    positional = (inspect.Parameter.POSITIONAL_ONLY, inspect.Parameter.POSITIONAL_OR_KEYWORD)
-    return any(p.kind in positional and (p.default is p.empty or p.name == "event") for p in parameters)
+    named = [p for p in parameters if p.kind in (p.POSITIONAL_ONLY, p.POSITIONAL_OR_KEYWORD)]
+    if any(p.default is p.empty or p.name == "event" for p in named):
+        return True
+    if named:  # `def handler(e=None)` leaves room for it; a method's optional parameter is a setting
+        return named[0].default is None and not inspect.ismethod(handler)
+    return any(p.kind is p.VAR_POSITIONAL for p in parameters)
 
 
 class Voice:
@@ -118,7 +123,7 @@ class Voice:
         self.settings = settings if settings is not None else EngineSettings()
         self.greeting, self.instructions = (greeting or "").strip() or None, instructions
         self.greeting_interruptible = greeting_interruptible
-        self._wait_rules, self._turn_detector = wait_rules, turn_detector
+        self._wait_rules, self._turn_detector = check_wait_rules(wait_rules), turn_detector
         self._transcribe_pace = transcribe_pace
         self._download = download
         self.engine: Optional[VoiceEngine] = None  # made by load()
