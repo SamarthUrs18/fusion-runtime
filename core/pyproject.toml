@@ -30,6 +30,7 @@ speech = [
     "kokoro-onnx>=0.6.1,<0.7",
     "huggingface-hub>=0.23.0",
     "httpx>=0.27.0",
+    "filelock>=3.12",  # one download per model at a time (huggingface-hub needs it too)
 ]
 # This machine's microphone and speakers, echo cancelled: Voice(...).talk() and
 # `fusion_runtime_core.audio.duplex_audio`. Linux also needs the PortAudio library (libportaudio2).

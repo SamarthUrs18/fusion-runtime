@@ -325,3 +325,45 @@ async def test_without_the_speech_extra_it_says_what_to_install(tmp_path, monkey
             call("whisper-tiny.en")
     with pytest.raises(ImportError, match=r"fusion-runtime-core\[speech\]"):
         models.tts("kokoro-v1.0")
+
+
+async def test_two_agents_fetching_one_model_take_turns(tmp_path, monkeypatch):
+    """Each Voice makes its own Models. Both wrote the same .part file, and both downloads failed."""
+    writing, most, fetched = 0, 0, 0
+
+    def pull_files(entry, root, *, on_bytes=None, cancelled=None):
+        nonlocal writing, most, fetched
+        writing += 1
+        most = max(most, writing)
+        if not Models(root).get(entry.id).installed:
+            fetched += 1
+            threading.Event().wait(0.3)
+            fill(root, Models(root), entry.id)
+        writing -= 1
+
+    monkeypatch.setattr(dl, "pull_files", pull_files)
+    first, second = Models(tmp_path), Models(tmp_path)
+    one = first.download("whisper-tiny.en")
+    await asyncio.sleep(0.1)
+    two = second.download("whisper-tiny.en")
+    with pytest.raises(DownloadError, match="is downloading"):
+        second.delete("whisper-tiny.en")
+    with pytest.raises(DownloadError, match="is downloading"):
+        Models(tmp_path).delete("whisper-tiny.en")  # another program's download counts too
+    assert (await one).installed and (await two).installed
+    assert most == 1 and fetched == 1
+    first.delete("whisper-tiny.en")
+    assert not (tmp_path / "stt/tiny.en").exists()
+
+
+async def test_a_download_waiting_for_another_can_be_cancelled(tmp_path, monkeypatch):
+    gate = threading.Event()
+    monkeypatch.setattr(dl, "pull_files", fake_pull(gate=gate))
+    one = Models(tmp_path).download("whisper-tiny.en")
+    await asyncio.sleep(0.1)
+    two = Models(tmp_path).download("whisper-tiny.en")
+    two.cancel()
+    with pytest.raises(DownloadCancelled):
+        await asyncio.wait_for(two, 2)
+    gate.set()
+    assert (await one).installed

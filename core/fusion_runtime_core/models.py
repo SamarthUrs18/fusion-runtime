@@ -31,11 +31,14 @@ from pathlib import Path
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from fusion_runtime_core.catalog.download import (
+    LOCK_NAME,
     PARTIAL_SUFFIX,
-    DownloadCancelled,
+    DownloadCancelled,  # noqa: F401  (apps catch it: from fusion_runtime_core.models import DownloadCancelled)
     DownloadError,
     bytes_to_download,
     check_disk_space,
+    download_lock,
+    is_being_downloaded,
     partial_bytes,
 )
 from fusion_runtime_core.catalog.entries import (
@@ -148,9 +151,6 @@ class Models:
             id_: entry for id_, entry in load_catalog().items() if OPENABLE_RUNTIMES.get(entry.stage) == entry.runtime
         }
         self._downloading: Dict[str, Download] = {}
-        # One writer per model: a stopped download's thread may still be finishing its last chunk
-        # when the next one starts, and both write the same .part file.
-        self._locks = {id_: threading.Lock() for id_ in self._catalog}
 
     def _entry(self, model_id: str) -> ModelEntry:
         entry = self._catalog.get(model_id)
@@ -179,7 +179,8 @@ class Models:
         NotEnoughDiskSpace before starting if the folder's disk can't hold it. Each file's size is
         checked, and its SHA-256 where Hugging Face publishes one, before it's put in place.
         """
-        _needs_speech_extra("httpx")
+        for module in ("httpx", "filelock"):
+            _needs_speech_extra(module)
         entry = self._entry(model_id)
         running = self._downloading.get(model_id)
         if running is not None and not running.done and not running._cancelled.is_set():
@@ -196,9 +197,9 @@ class Models:
     def _pull(self, entry: ModelEntry, download: Download) -> None:
         from fusion_runtime_core.catalog.download import pull_files
 
-        with self._locks[entry.id]:
-            if download._cancelled.is_set():
-                raise DownloadCancelled(f"{entry.id}: download cancelled")
+        # One writer per model: another Voice or program may be fetching it too, or a stopped
+        # download's thread may still be finishing its last chunk
+        with download_lock(entry, self.root, download._cancelled.is_set):
             pull_files(entry, self.root, on_bytes=download._advance, cancelled=download._cancelled.is_set)
 
     async def _run(self, entry: ModelEntry, download: Download) -> ModelInfo:
@@ -226,11 +227,11 @@ class Models:
         """
         entry = self._entry(model_id)
         running = self._downloading.get(model_id)
-        if running is not None and not running.done:
+        if (running is not None and not running.done) or is_being_downloaded(entry, self.root):
             raise DownloadError(f"{model_id} is downloading: cancel it first")
         base = self.root / entry.local_dir
         names = list(entry.files) + ([entry.builds] if entry.builds else [])
-        names += [name + PARTIAL_SUFFIX for name in names]
+        names += [name + PARTIAL_SUFFIX for name in names] + [LOCK_NAME]
         for name in names:
             path = base / name
             if path.is_file() or path.is_symlink():

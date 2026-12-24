@@ -1,10 +1,11 @@
 """Downloading models into the model directory: catalog entries, and any Hugging Face repo."""
+import contextlib
 import json
 import os
 import re
 import shutil
 from pathlib import Path
-from typing import Callable, Optional
+from typing import Callable, Iterator, Optional
 
 from fusion_runtime_core.catalog.entries import ModelEntry, format_size, missing_files
 
@@ -106,6 +107,7 @@ def _pull_huggingface(entry: ModelEntry, root: Path, force: bool, log: Callable[
 
 CHUNK_BYTES = 1 << 20
 PARTIAL_SUFFIX = ".part"
+LOCK_NAME = ".download.lock"  # held by the one download writing this model's files
 USER_AGENT = "fusion-runtime-core"
 
 
@@ -190,6 +192,47 @@ def fetch_file(url: str, dest: Path, *, size: int, token: Optional[str] = None,
             raise DownloadError(f"{dest.name}: checksum doesn't match the one Hugging Face publishes; "
                                 "the partial file was removed, download it again")
     os.replace(part, dest)
+
+
+@contextlib.contextmanager
+def download_lock(entry: ModelEntry, root: Path, cancelled: Optional[Callable[[], bool]] = None) -> Iterator[None]:
+    """One download writes a model's files at a time, whichever object or program started it: two of
+    them appending to the same .part file ruin it. Waits for the other; what it fetched is then there.
+
+    An operating system lock, so one held by a program that crashed is free again."""
+    from filelock import FileLock, Timeout
+
+    folder = root / entry.local_dir
+    folder.mkdir(parents=True, exist_ok=True)
+    lock = FileLock(str(folder / LOCK_NAME))
+    while True:
+        if cancelled is not None and cancelled():
+            raise DownloadCancelled(f"{entry.id}: download cancelled")
+        try:
+            lock.acquire(timeout=0.2)
+            break
+        except Timeout:
+            continue
+    try:
+        yield
+    finally:
+        lock.release()
+
+
+def is_being_downloaded(entry: ModelEntry, root: Path) -> bool:
+    """Whether a download, of this program or another, is writing this model's files now."""
+    path = root / entry.local_dir / LOCK_NAME
+    if not path.is_file():
+        return False
+    from filelock import FileLock, Timeout
+
+    lock = FileLock(str(path))
+    try:
+        lock.acquire(timeout=0)
+    except Timeout:
+        return True
+    lock.release()
+    return False
 
 
 def pull_files(entry: ModelEntry, root: Path, *, on_bytes: Optional[Callable[[int], None]] = None,
