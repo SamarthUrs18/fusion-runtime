@@ -127,7 +127,12 @@ class TurnTranscriber:
         window = bytes(self.buffer[-self.max_bytes:]) if covered > self.max_bytes else bytes(self.buffer)
         self._asked_bytes = covered
         started = time.perf_counter()
-        result = await self._transcribe(window)
+        try:
+            result = await self._transcribe(window)
+        except Exception:
+            if epoch != self.epoch:
+                return None  # the turn ended while this ran: nothing waits for its words
+            raise
         self._last_took_s = time.perf_counter() - started
         self.step_bytes = self._next_step()
         if epoch != self.epoch:
@@ -143,16 +148,25 @@ class TurnTranscriber:
         )
 
     async def stream(self, audio_chunks: AsyncIterator[bytes],
-                     reset_signal: Optional[asyncio.Event] = None) -> AsyncIterator[PartialTranscript]:
+                     reset_signal: Optional[asyncio.Event] = None,
+                     on_failure: Optional[Callable[[Exception], None]] = None) -> AsyncIterator[PartialTranscript]:
         """Partial transcripts as speech arrives, and a final one when the audio ends.
 
         `reset_signal`, when set by the caller, starts a new turn on the next chunk.
+        `on_failure` is told of a request that failed, and the stream goes on: the audio is still
+        here, so the next pass covers it too. Without it, the error is raised.
         """
         async for chunk in audio_chunks:
             if reset_signal is not None and reset_signal.is_set():
                 self.reset()
                 reset_signal.clear()
-            result = await self.feed(chunk)
+            try:
+                result = await self.feed(chunk)
+            except Exception as e:
+                if on_failure is None:
+                    raise
+                on_failure(e)
+                continue
             if result is not None:
                 yield result
 
@@ -166,7 +180,13 @@ class TurnTranscriber:
             reset_signal.clear()
             return
         if self.untranscribed_bytes > 0:
-            result = await self._run()
+            try:
+                result = await self._run()
+            except Exception as e:
+                if on_failure is None:
+                    raise
+                on_failure(e)
+                return
             if result is not None:
                 yield result
 

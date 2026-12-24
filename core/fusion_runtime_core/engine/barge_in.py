@@ -31,6 +31,7 @@ class SpokenReply:
     round: int = 0  # tool rounds: the reply after a tool call is a new round
     plays_until: Optional[float] = None  # time.monotonic() the audio sent so far can't have finished before
     turn_id: Optional[str] = None  # the turn this replies to (it may still be playing after that turn ended)
+    failed: Optional[Exception] = None  # text-to-speech failed: nothing more of this reply is said
 
     def start_sentence(self, text: str) -> int:
         self.sentences.append(_Sentence(text=text.strip(), round=self.round))

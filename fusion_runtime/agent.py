@@ -57,6 +57,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
+from fusion_runtime_core.contract.turn import check_wait_rules
+
 DEFAULT_PROMPT = "You are a helpful voice assistant. Answer briefly."
 
 # Runtimes that can appear in front of a model reference ("vllm:hf:org/repo").
@@ -174,7 +176,7 @@ class Turns:
     detector: Optional[Stage] = None
     wait_ms: Optional[int] = None  # silence before the agent answers
     interrupt_after_ms: Optional[int] = None  # speech over the agent before it stops
-    resume_window_ms: Optional[int] = None  # pausing no longer than this and carrying on continues the same turn
+    resume_window_ms: Optional[int] = None  # carrying on within this long of the turn's end continues that turn
     wait_rules: Optional[tuple] = None  # longer waits (and acknowledgements) after some words; None: the defaults
     transcribe_pace: Optional[Any] = None  # how often a caller still talking is transcribed; None: the default
     options: Dict[str, Any] = field(default_factory=dict)
@@ -194,14 +196,10 @@ class Turns:
                 raise AgentError(f"Turns({name}=...) must be a whole number of milliseconds, got {value!r}")
             object.__setattr__(self, name, value)
         if wait_rules is not None:
-            if isinstance(wait_rules, (str, bytes)) or not hasattr(wait_rules, "__iter__"):
-                raise AgentError(f"Turns(wait_rules=...) is a list of rules, got {type(wait_rules).__name__}")
-            wait_rules = tuple(wait_rules)
-            for rule in wait_rules:
-                if not callable(getattr(rule, "wait", None)):
-                    raise AgentError(
-                        f"Turns(wait_rules=...) takes rules with a wait(transcript, ...) method, such as "
-                        f"NumbersReadOut(), got {rule!r}")
+            try:
+                wait_rules = tuple(check_wait_rules(wait_rules))
+            except TypeError as e:
+                raise AgentError(f"Turns(wait_rules=...): {e}") from None
         object.__setattr__(self, "wait_rules", wait_rules)
         if transcribe_pace is not None and (isinstance(transcribe_pace, type)
                                             or not callable(getattr(transcribe_pace, "next_after", None))):

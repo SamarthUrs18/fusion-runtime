@@ -179,7 +179,7 @@ class TurnDetectionConfig(BaseModel):
 
     # Speaking again this soon after pausing (and cutting off the reply) continues that turn
     # instead of starting a new one: "hello ... my name is" reaches the LLM as one message.
-    # Measured from when the caller stopped to when they started again. 0 turns this off.
+    # Measured from when the wait before answering was over to when they started again. 0 turns this off.
     resume_window_ms: int = 1500
 
     # How long the caller must talk over the agent before it stops (interruption).

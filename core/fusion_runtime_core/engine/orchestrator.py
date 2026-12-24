@@ -8,6 +8,7 @@ import asyncio
 import contextlib
 import difflib
 import itertools
+import math
 import time
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
@@ -30,6 +31,7 @@ from fusion_runtime_core.contract import (
     TurnRequest,
     WaitRule,
 )
+from fusion_runtime_core.contract.turn import check_wait, check_wait_rules
 from fusion_runtime_core.engine.barge_in import BargeInState
 from fusion_runtime_core.engine.conversation import Conversation
 from fusion_runtime_core.engine.scheduler import ModelScheduler
@@ -86,7 +88,7 @@ class VoiceEngine:
         self.turn_detector: Optional[TurnDetector] = turn_detector  # None: silence only, set up by initialize()
         # Rules for longer waits (and acknowledgements) after some words, numbers read out in pieces
         # by default (see fusion_runtime_core.contract.turn.WaitRule). None: the defaults; [] none.
-        self.wait_rules: Optional[List[WaitRule]] = list(wait_rules) if wait_rules is not None else None
+        self.wait_rules: Optional[List[WaitRule]] = check_wait_rules(wait_rules)
         # How often a turn is transcribed while the person is still talking (see
         # fusion_runtime_core.turns.pace). None: every second, less often when the model is slow.
         self.transcribe_pace: Optional[TranscribePace] = transcribe_pace
@@ -244,7 +246,8 @@ class VoiceEngine:
             the reply to that turn was withdrawn and its words join the new turn
           {"type": "error", "turn_id": ..., "conversation_continues": True, "code": ...,
             "message": ..., "fix": ..., "retryable": ...} — one turn failed (the brain or the
-            model raised): nothing was said for it, and the conversation keeps listening. After
+            model raised, or the caller's words couldn't be transcribed or the reply said): the
+            rest of its answer isn't said, and the conversation keeps listening. After
             `max_failed_turns` failures in a row (TurnSettings, 3 by default) run_pipeline
             raises the last one instead, with the failed turn's id as `fusion_turn_id`
           {"type": "ended"} — the agent ended the call (`call.end()`), its last words have been
@@ -631,6 +634,8 @@ class VoiceEngine:
             vad_filtered = self._keep_turn_audio(vad_filtered, turn_state)
 
         def note(result: PartialTranscript) -> None:
+            if turn_state is not None:
+                turn_state.transcript_error = None  # it covers the whole turn, so nothing is missing now
             if result.text and trace is not None:
                 turn = trace.listening_turn()
                 turn.add("stt_windows")
@@ -649,6 +654,18 @@ class VoiceEngine:
                     # _llm_stage once turn detection has decided the turn is over.
                     emit({"type": "transcript", "text": result.text, "is_final": False})
 
+        def request_failed(e: Exception) -> None:
+            """One failed request isn't the end of the call: the turn's audio is kept, and transcribed
+            again on the next pass. Whether its words were lost is decided when the turn ends."""
+            e = tag_stage(e, "stt")
+            if turn_state is None:
+                raise e  # nothing decides turns, so there's nobody to tell
+            turn_state.transcript_error = e
+            if trace is not None:
+                trace.event("stt.request_failed", turn=trace.listening_turn(), level="warning", stage="stt",
+                            error=describe_error(e, "stt"),
+                            hint="the audio is kept, and transcribed again on the next pass")
+
         # Re-transcribe the turn so far as speech arrives (see engine/streaming.py). Turn
         # detection reaches the transcriber through turn_state, to transcribe the last
         # words during a pause and to start the next turn.
@@ -658,7 +675,8 @@ class VoiceEngine:
                 try:
                     result = await transcriber.finalize()
                 except Exception as e:
-                    raise tag_stage(e, "stt")
+                    request_failed(e)
+                    raise
                 if result is not None:
                     note(result)
                 return result
@@ -666,7 +684,7 @@ class VoiceEngine:
             turn_state.finalize_transcript = finalize
             turn_state.start_next_turn = transcriber.reset
             turn_state.next_transcript_s = transcriber.due_s
-        stream = transcriber.stream(vad_filtered, reset_signal=stt_reset)
+        stream = transcriber.stream(vad_filtered, reset_signal=stt_reset, on_failure=request_failed)
         while True:
             try:
                 result = await stream.__anext__()
@@ -890,6 +908,7 @@ class VoiceEngine:
         last_turn_started: Optional[float] = None
         last_turn_id: Optional[str] = None  # the turn the latest reply was for
         last_turn_speech_end: Optional[float] = None  # when the caller stopped speaking in that turn
+        last_turn_wait_s = 0.0  # how much of their pause after it had passed when the turn ended
         failed_turns = 0  # in a row: one failed turn doesn't end the conversation, a run of them does
         # The last reply recorded whole, with its audio record: if the user cuts in while it's still
         # playing, the history keeps only what they heard of it (revised when the next turn starts)
@@ -982,9 +1001,7 @@ class VoiceEngine:
             for rule in rules:
                 name = getattr(rule, "name", None) or type(rule).__name__
                 try:
-                    answer = rule.wait(text, acknowledged=ack["for"], language=turn_language())
-                    if answer is not None and (not isinstance(answer.ms, (int, float)) or answer.ms < 0):
-                        raise ValueError(f"wait rule {name!r} answered a wait of {answer.ms!r} ms")
+                    answer = check_wait(rule.wait(text, acknowledged=ack["for"], language=turn_language()))
                 except Exception as e:
                     if name not in failed_rules:  # once per call: the other waits keep working
                         failed_rules.add(name)
@@ -1004,7 +1021,8 @@ class VoiceEngine:
             if p is None:
                 ruled = rule_wait(text) if rules else None
                 if ruled is not None:
-                    return ruled[0].ms, None, ruled[0], ruled[1]
+                    # Rules only lengthen the wait: with Turns(wait_ms=1500), a number still gets 1.5 s
+                    return max(ruled[0].ms, turn_config.min_silence_ms), None, ruled[0], ruled[1]
                 return turn_config.min_silence_ms, None, None, None
             if p >= turn_config.likely_threshold:
                 return turn_config.min_confident_silence_ms, p, None, None
@@ -1041,6 +1059,8 @@ class VoiceEngine:
             )
 
         finalize_task: Optional[asyncio.Task] = None
+        words_failed: Optional[Exception] = None  # the turn is over, but its words couldn't be transcribed
+        paused_for_ms: Optional[float] = None  # the caller's pause when it ended the turn (None: it hasn't)
 
         async def last_words_transcribed() -> None:
             """Wait for the words said since the last partial transcript, if any are being transcribed."""
@@ -1059,8 +1079,17 @@ class VoiceEngine:
             if result is not None:
                 take_transcript(result)
 
+        async def last_words_error() -> Optional[Exception]:
+            """last_words_transcribed(), with a failure returned: raised here, it would end this watcher,
+            and no turn would ever end again."""
+            try:
+                await last_words_transcribed()
+            except Exception as e:
+                return e
+            return None
+
         async def watch_for_turn_end():
-            nonlocal predict_task, finalize_task
+            nonlocal predict_task, finalize_task, words_failed, paused_for_ms
             finalized_this_pause = False
             try:
                 while True:
@@ -1068,8 +1097,15 @@ class VoiceEngine:
                     paused_ms = turn_state.silence_ms if turn_state is not None and turn_state.vad_active else 0.0
                     if paused_ms == 0:
                         finalized_this_pause = False
+                        paused_for_ms = None
+                        if words_failed is not None and turn_state.vad_active:
+                            # They carried on before it was reported: it's transcribed again at the next pause
+                            words_failed = None
+                            turn_ready.clear()
+                    if words_failed is not None:
+                        continue  # reported once the reply being said lets go
                     if finalize_task is not None and finalize_task.done():
-                        await last_words_transcribed()  # collect it (or raise its error)
+                        await last_words_error()  # collect it; one that failed is tried again to end the turn
                     elif (finalize_task is None and not finalized_this_pause and paused_ms >= FINALIZE_AFTER_SILENCE_MS
                           and getattr(turn_state, "finalize_transcript", None) is not None):
                         finalized_this_pause = True
@@ -1084,9 +1120,18 @@ class VoiceEngine:
                         drop_after = turn_config.min_silence_ms + (0 if can_finalize else 1500)
                         if (paused_ms >= drop_after and getattr(turn_state, "heard_speech", False)
                                 and finalize_task is None):
-                            await last_words_transcribed()
-                            if not pending_transcript.strip() and turn_state.silence_ms >= drop_after:
-                                drop_wordless_turn(turn_state.silence_ms)
+                            error = await last_words_error()
+                            if turn_state.silence_ms >= drop_after:
+                                if error is not None:
+                                    words_failed = error
+                                    turn_ready.set()
+                                elif not pending_transcript.strip():
+                                    drop_wordless_turn(turn_state.silence_ms)
+                        elif turn_state is not None and not turn_state.vad_active:
+                            # No voice detector, so no pause to wait for: say so now, or it's never said
+                            words_failed = getattr(turn_state, "transcript_error", None)
+                            if words_failed is not None:
+                                turn_ready.set()
                         continue
 
                     if ask_detector:
@@ -1111,9 +1156,15 @@ class VoiceEngine:
                         acknowledge_ready.set()
                         continue
                     if vad_ok and caller_pause_ms(turn_state.silence_ms) >= threshold:
-                        await last_words_transcribed()
+                        if paused_for_ms is None:
+                            paused_for_ms = turn_state.silence_ms
+                        error = await last_words_error()
                         if caller_pause_ms(turn_state.silence_ms) < threshold:
                             continue  # they started talking again while the last words were transcribed
+                        if error is not None:
+                            words_failed = error
+                            turn_ready.set()
+                            continue
                         text = pending_transcript.strip()
                         record_turn_end("silence", threshold, text, p, rule_name,
                                         silence_ms=caller_pause_ms(turn_state.silence_ms))
@@ -1136,7 +1187,10 @@ class VoiceEngine:
                     if due is not None:  # a slow model's next words are further apart: that isn't silence
                         idle_ceiling += max(0.0, due() * 1000 - 1500)
                     if idle_ms >= idle_ceiling:
-                        await last_words_transcribed()
+                        words_failed = await last_words_error()
+                        if words_failed is not None:
+                            turn_ready.set()
+                            continue
                         if pending_transcript.strip() != text:
                             continue  # there were new words after all: they're still talking
                         record_turn_end("no_new_words" if vad_ok else "no_vad_idle", threshold,
@@ -1146,6 +1200,8 @@ class VoiceEngine:
                 for task in (predict_task, finalize_task):
                     if task is not None and not task.done():
                         task.cancel()
+                    elif task is not None and not task.cancelled():
+                        task.exception()  # retrieved, so it isn't reported as never retrieved
 
         def start_next_turn() -> None:
             """This turn's words are taken: anything heard from now on belongs to the next turn."""
@@ -1157,6 +1213,7 @@ class VoiceEngine:
                 turn_state.speech_audio.clear()
                 turn_state.heard_speech = False
                 turn_state.speech_ms = 0.0
+                turn_state.transcript_error = None
                 if turn_state.start_next_turn is not None:
                     turn_state.start_next_turn()
 
@@ -1181,7 +1238,9 @@ class VoiceEngine:
             it replaces: the brain was already asked about it, and may have acted on it.
 
             "Right after" is the caller's own pause: from when they stopped speaking to when they
-            started again, both on the audio's arrival clock. It used to be measured from when the
+            started again, both on the audio's arrival clock, less the part of it that ended the
+            turn. Until then the agent was still waiting, so with a long wait (1.5 s, or a number
+            being read out) that part alone used the whole window up. It used to be measured from when the
             agent started on the reply to when the cut-in counted, which adds the wait before
             answering, the speech it takes to count as a cut-in and any lag in checking it: on
             13 Dec a 0.75 s pause in "one zero ... four three" measured 1.5 s, and the order number
@@ -1192,7 +1251,7 @@ class VoiceEngine:
                 return None
             gap_s = fired_at - last_turn_started
             started_again = getattr(barge_in, "speech_started_at", None)
-            pause_s = (max(0.0, started_again - last_turn_speech_end)
+            pause_s = (max(0.0, started_again - last_turn_speech_end - last_turn_wait_s)
                        if started_again is not None and last_turn_speech_end is not None else None)
             if (pause_s if pause_s is not None else gap_s) > window_s:
                 return None
@@ -1229,11 +1288,12 @@ class VoiceEngine:
 
         async def process_turn(transcript: str) -> AsyncIterator[str]:
             nonlocal first_token, response_buffer, last_bot_text, last_turn_started, last_turn_id, recorded_reply
-            nonlocal round_text_now, last_stored_turn, last_turn_speech_end
+            nonlocal round_text_now, last_stored_turn, last_turn_speech_end, last_turn_wait_s
             revise_cut_off_reply()
             replaces = resume_previous_turn()
             # When the caller stopped speaking this turn: the next turn's pause is measured from it
             last_turn_speech_end = turn_state.speech_ended_at if turn_state is not None else None
+            last_turn_wait_s = (paused_for_ms or 0.0) / 1000
             last_stored_turn = None
             if replaces is None and conversation.has_carried_text:
                 # The last turn was cut off before the brain said anything (it was thinking), so
@@ -1264,6 +1324,12 @@ class VoiceEngine:
             if barge_in is not None:
                 barge_in.mark_speaking()
                 barge_in.reply.turn_id = turn_id
+            spoken_reply = barge_in.reply if barge_in is not None else None
+
+            def check_speech() -> None:
+                """The speech stage couldn't say this reply: the turn fails, as when the brain does."""
+                if spoken_reply is not None and spoken_reply.failed is not None and not barge_in.fired:
+                    raise spoken_reply.failed
 
             llm_config = getattr(self.config, "llm", None)
             resolved = self.__dict__.get("resolved_models", {}).get("llm")
@@ -1414,11 +1480,13 @@ class VoiceEngine:
 
                                 if llm_result.text:
                                     yield llm_result.text
+                                    check_speech()
                                 if llm_result.finish_reason is not None:
                                     # Lets TTS speak the last sentence now, while this turn is still open,
                                     # instead of waiting for a token after the final full stop that never comes.
                                     # Before a tool call, that's the "Let me check" the caller hears while it runs.
                                     yield END_OF_REPLY
+                                    check_speech()
                         finally:
                             if stop_wait is not None:
                                 stop_wait.cancel()
@@ -1474,8 +1542,14 @@ class VoiceEngine:
                 # The turn failed (maybe_process_turn reports it). Tools that already ran stay in
                 # the history, as they do when the caller cuts in: otherwise the model sees no
                 # record of them when the caller asks again, and a booking is made twice.
-                if steps:
-                    last_stored_turn = conversation.add_turn(transcript, "", steps=steps)
+                # When it's the speech that failed, so does what was said of the reply before it did.
+                said = ""
+                if spoken_reply is not None and spoken_reply.failed is not None:
+                    said = spoken_reply.heard(math.inf, spoken_reply.round or None)
+                if steps or said:
+                    last_stored_turn = conversation.add_turn(transcript, said, interrupted=bool(said), steps=steps)
+                    if said:
+                        recorded_reply = (last_stored_turn, spoken_reply)  # they may still cut in on it
                 raise
             response_buffer = response_buffer.strip()
             if barge_in is not None:
@@ -1546,19 +1620,26 @@ class VoiceEngine:
             first_token = True
             response_buffer = ""
 
-        def turn_failed(e: Exception, ends_conversation: bool = False) -> None:
-            """One failed turn (the brain or the model raised): report it and keep listening. Its
+        def turn_failed(e: Exception, unheard: bool = False) -> None:
+            """One failed turn (the brain, or a speech request): report it and keep listening. Its
             words aren't carried into the next turn: the user just asks again. Tools that already
             ran are kept, with the words that asked for them (process_turn stores them).
+            `unheard`: the caller's words couldn't be transcribed, so the turn is still the one listened to.
 
             The last of `max_failed_turns` in a row ends the conversation instead: the turn is
             still recorded as failed, and the exception carries its turn id (`fusion_turn_id`) for
-            whoever reports the end, since the error is raised rather than emitted here."""
+            whoever reports the end, since the error is raised here rather than emitted."""
+            nonlocal failed_turns
+            failed_turns += 1
+            limit = getattr(turn_config, "max_failed_turns", 3)
+            ends_conversation = bool(limit) and failed_turns >= limit
             turn_cleared()
             conversation.forget_carried()
             info = describe_error(e, getattr(e, STAGE_ATTR, None) or "llm")
-            turn = trace.responding if trace is not None else None
-            turn_id = turn.turn_id if turn is not None else last_turn_id
+            turn = None
+            if trace is not None:
+                turn = trace.listening_turn() if unheard else trace.responding
+            turn_id = turn.turn_id if turn is not None else None if unheard else last_turn_id
             if trace is not None:
                 trace.event("turn.failed", turn=turn, level="error", stage=info.stage or "llm", error=info,
                             failed_in_a_row=failed_turns,
@@ -1569,9 +1650,17 @@ class VoiceEngine:
             if ends_conversation:
                 with contextlib.suppress(Exception):
                     e.fusion_turn_id = turn_id
-                return
+                raise e  # a run of failures: the agent can't answer
             if emit:
                 emit({"type": "error", "turn_id": turn_id, "conversation_continues": True, **info.for_client()})
+
+        def words_lost(e: Exception) -> None:
+            """The caller finished their turn, but it couldn't be transcribed: a failed turn. What there
+            is of it isn't answered: with its last words missing, "order 10" isn't order 104."""
+            if stt_reset is not None:
+                stt_reset.set()
+            turn_failed(e, unheard=True)
+            start_next_turn()
 
         async def speak_greeting(text: str) -> AsyncIterator[str]:
             """The agent's first words, before the caller says anything.
@@ -1602,6 +1691,9 @@ class VoiceEngine:
                 yield END_OF_REPLY
             if barge_in is not None:
                 barge_in.mark_idle()
+                if barge_in.reply.failed is not None:
+                    conversation.greeting = barge_in.reply.heard(math.inf)  # the brain knows what was said
+                    turn_failed(barge_in.reply.failed)
 
         min_speech_ms = getattr(getattr(self.config, "vad", None), "min_speech_ms", 0) or 0
 
@@ -1645,6 +1737,10 @@ class VoiceEngine:
                     emit({"type": "response", "text": text, "is_final": True, "acknowledgement": True})
                 yield text
                 yield END_OF_REPLY
+                if barge_in is not None and barge_in.reply.failed is not None and trace is not None:
+                    # Only a courtesy, so the turn goes on without it
+                    trace.event("turn.acknowledgement_failed", turn=trace.listening_turn(), level="warning",
+                                stage="tts", rule=rule_name, error=describe_error(barge_in.reply.failed, "tts"))
             finally:
                 # The caller's time to carry on starts when it has played, not when it was sent
                 ended = time.monotonic()
@@ -1699,11 +1795,6 @@ class VoiceEngine:
                 yield REPLY_CUT_OFF
                 return
             except Exception as e:
-                failed_turns += 1
-                limit = getattr(turn_config, "max_failed_turns", 3)
-                if limit and failed_turns >= limit:
-                    turn_failed(e, ends_conversation=True)
-                    raise  # a run of failures: the agent can't answer, so the conversation ends
                 turn_failed(e)
                 yield REPLY_CUT_OFF  # nothing half-said is left to be spoken
                 return
@@ -1734,13 +1825,16 @@ class VoiceEngine:
                 acknowledge_wait = asyncio.create_task(acknowledge_ready.wait())
                 end_wait = asyncio.create_task(call._wake.wait())
                 done, _ = await asyncio.wait(
-                    {ready_wait, accumulate_task, acknowledge_wait, end_wait},
+                    {ready_wait, accumulate_task, acknowledge_wait, end_wait, watcher_task},
                     return_when=asyncio.FIRST_COMPLETED,
                 )
                 for waiting in (acknowledge_wait, end_wait):
                     waiting.cancel()
                     with contextlib.suppress(asyncio.CancelledError):
                         await waiting
+
+                if watcher_task.done():
+                    await watcher_task  # it runs as long as the call, so this raises what stopped it
 
                 if call.ending and not accumulate_task.done():
                     ready_wait.cancel()  # a turn that's ready is still there if the call goes on
@@ -1764,7 +1858,10 @@ class VoiceEngine:
                         turn_state.silence_ms = 0.0
                     transcript = pending_transcript.strip()
                     pending_transcript = ""
-                    if transcript:
+                    error, words_failed = words_failed, None
+                    if error is not None:
+                        words_lost(error)
+                    elif transcript:
                         async with contextlib.aclosing(maybe_process_turn(transcript)) as tokens:  # closed on hang-up too
                             async for token in tokens:
                                 yield token
@@ -1778,7 +1875,10 @@ class VoiceEngine:
                     await ready_wait
                 transcript = pending_transcript.strip()
                 pending_transcript = ""
-                if transcript:
+                error = getattr(turn_state, "transcript_error", None)
+                if error is not None:
+                    words_lost(error)
+                elif transcript:
                     async with contextlib.aclosing(maybe_process_turn(transcript)) as tokens:  # closed on hang-up too
                         async for token in tokens:
                             yield token
@@ -1953,7 +2053,7 @@ class VoiceEngine:
 
         prerendered = self.__dict__.get("_prerendered", {})
         async for segment in speakable_segments(llm_stream):
-            if not segment.strip() or cut_off():
+            if not segment.strip() or cut_off() or (barge_in is not None and barge_in.reply.failed is not None):
                 continue
             # Which words went out as audio, and when: a reply cut off is recorded as heard
             spoken = barge_in.reply if barge_in is not None else None
@@ -1983,8 +2083,6 @@ class VoiceEngine:
                             if spoken is not None:
                                 spoken.finish_sentence(index)  # all of its audio went out
                             break
-                        except Exception as e:
-                            raise tag_stage(e, "tts")
                     synth_ms = (time.perf_counter() - started) * 1000
                     pcm = _resample_pcm16(chunk.pcm, chunk.sample_rate, output_rate)
                     if trace is not None and trace.responding is not None and pcm:
@@ -2008,6 +2106,11 @@ class VoiceEngine:
                     if spoken is not None:
                         spoken.add_audio(index, len(pcm) / 2 / output_rate)
                     yield pcm
+            except Exception as e:
+                tag_stage(e, "tts")
+                if spoken is None:
+                    raise
+                spoken.failed = e  # the turn it answers fails (process_turn), not the whole call
             finally:
                 await stream.aclose()
 

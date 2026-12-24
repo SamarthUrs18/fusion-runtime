@@ -438,6 +438,12 @@ class TestNumbersReadOutInPieces:
         assert results[0] is None, "answered the first half of a number after the usual wait"
         assert results[-1] == "ok"
 
+    async def test_a_longer_usual_wait_is_never_shortened(self):
+        orch = make_orchestrator(min_silence_ms=1500)  # Turns(wait_ms=1500); a number's own wait is 1 s
+        results = await first_reply_times(orch, "My order number is 104.", [1.25, 1.9])
+        assert results[0] is None, "cut in on a number sooner than on other words"
+        assert results[-1] == "ok"
+
     async def test_number_wait_zero_turns_it_off(self):
         orch = make_orchestrator(min_silence_ms=400)
         orch.config.turn_detection.number_wait_ms = 0
@@ -448,10 +454,10 @@ class TestNumbersReadOutInPieces:
         assert (await first_reply_times(orch, "Order 1042.", [0.5]))[-1] == "ok"
 
 
-async def resumed_calls(pause_s: float, cut_in_after_s: float, window_ms: int = 200):
+async def resumed_calls(pause_s: float, cut_in_after_s: float, window_ms: int = 200, wait_ms: int = 50):
     """The caller says "Hello.", pauses `pause_s`, and carries on; the cut-in counts `cut_in_after_s`
     after the reply started. Returns what the brain was asked each time."""
-    orch = make_orchestrator(min_silence_ms=50)
+    orch = make_orchestrator(min_silence_ms=wait_ms)
     orch.config.turn_detection.resume_window_ms = window_ms
     calls = []
     replied = asyncio.Event()
@@ -495,6 +501,13 @@ class TestResumedOnTheCallersOwnPause:
         long after the window, but the caller only paused 100 ms."""
         calls = await resumed_calls(pause_s=0.1, cut_in_after_s=0.4)
         assert calls[1] == ["sys", "Hello. My name is Priya."]
+
+    async def test_the_wait_before_answering_doesnt_use_the_window_up(self):
+        """Waiting 600 ms with a 200 ms window: a pause of 700 ms is 100 ms after the turn ended."""
+        calls = await resumed_calls(pause_s=0.7, cut_in_after_s=0.2, wait_ms=600)
+        assert calls[1] == ["sys", "Hello. My name is Priya."]
+        calls = await resumed_calls(pause_s=1.2, cut_in_after_s=0.7, wait_ms=600)
+        assert calls[1] == ["sys", "Hello.", "Hi!", "My name is Priya."]
 
     async def test_a_long_pause_is_a_new_turn_even_when_the_cut_in_counted_quickly(self):
         calls = await resumed_calls(pause_s=2.0, cut_in_after_s=0.05)  # after "Hi!" was said

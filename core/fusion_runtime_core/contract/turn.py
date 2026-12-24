@@ -19,9 +19,10 @@ transcript and recent messages), audio models (prosody: pitch and pace at
 the end of speech), heuristics, or a call to a service. Declare what you use
 with `uses_audio` / `uses_history` so the engine only collects what's needed.
 """
+import math
 from abc import abstractmethod
 from dataclasses import dataclass, field
-from typing import Optional, Sequence
+from typing import Any, List, Optional, Sequence
 
 from fusion_runtime_core.contract.common import ModelRuntime, Request
 from fusion_runtime_core.contract.llm import Message
@@ -82,13 +83,13 @@ class WaitRule:
     The agent answers after `min_silence_ms` (Turns wait_ms) of silence. A rule changes that for
     words that usually go on after a pause ("my number is 98 45 ..."), and can have the agent
     acknowledge each piece the way a person taking down a phone number does. Several rules can be
-    given; when more than one answers, the longest wait wins. A turn detector's answer, when there
-    is one, comes first.
+    given; when more than one answers, the longest wait wins, and a wait shorter than the usual one
+    changes nothing. A turn detector's answer, when there is one, comes first.
 
     Rules are shared by every call at once, so keep no state on them: what this turn has already
     acknowledged is passed in. `wait` is called each time the words change, on the event loop, so it
-    must be quick (no I/O). A rule that raises is logged once per call and skipped; it never holds a
-    turn up.
+    must be quick (no I/O). A rule that raises, or answers something that isn't a wait, is logged once
+    per call and skipped; it never holds a turn up.
     """
 
     name: str = "rule"
@@ -101,3 +102,36 @@ class WaitRule:
         language       the language heard, when known
         """
         raise NotImplementedError
+
+
+def check_wait_rules(rules: Any) -> Optional[List[WaitRule]]:
+    """The rules as a list, or a TypeError for something that isn't one, before any call depends on it."""
+    if rules is None:
+        return None
+    if isinstance(rules, (str, bytes)) or not hasattr(rules, "__iter__"):
+        raise TypeError(f"wait_rules is a list of rules, not {type(rules).__name__}")
+    rules = list(rules)
+    for rule in rules:
+        if isinstance(rule, type):
+            raise TypeError(f"wait_rules takes rules, not their classes: {rule.__name__}(), not {rule.__name__}")
+        if not callable(getattr(rule, "wait", None)):
+            raise TypeError(f"wait_rules takes rules with a wait(transcript, ...) method, such as NumbersReadOut(), "
+                            f"not {rule!r}")
+    return rules
+
+
+def check_wait(answer: Any) -> Optional[Wait]:
+    """A rule's answer if the engine can act on it, else a TypeError or ValueError saying what's wrong."""
+    if answer is None:
+        return None
+    if not isinstance(answer, Wait):
+        raise TypeError(f"a wait rule answers a Wait or None, not {type(answer).__name__}")
+    timings = [("ms", answer.ms)]
+    if answer.acknowledge is not None:
+        if not isinstance(answer.acknowledge, str) or not answer.acknowledge.strip():
+            raise ValueError(f"Wait(acknowledge=...) is a phrase to say, not {answer.acknowledge!r}")
+        timings.append(("acknowledge_after_ms", answer.acknowledge_after_ms))
+    for name, value in timings:
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value < 0:
+            raise ValueError(f"Wait({name}=...) is a number of milliseconds, 0 or more, not {value!r}")
+    return answer

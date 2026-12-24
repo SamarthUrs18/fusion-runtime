@@ -34,5 +34,8 @@ class TurnState:
     # PartialTranscript or None), and start the next turn's transcript right away.
     finalize_transcript: Optional[Callable[[], Awaitable[Any]]] = None
     start_next_turn: Optional[Callable[[], None]] = None
+    # Also set by the STT stage: the latest request failed, so words said since the last transcript
+    # are missing from it. Cleared by the next one that works, and when the next turn starts.
+    transcript_error: Optional[Exception] = None
     # Also set by the STT stage: seconds until the next transcript is due while they keep talking.
     next_transcript_s: Optional[Callable[[], float]] = None
