@@ -53,7 +53,7 @@ import typing
 from dataclasses import dataclass, field
 from typing import Any, Callable, Dict, List, Mapping, Optional, Sequence, Tuple, Union
 
-from fusion_runtime_core.call import Call, _running_for
+from fusion_runtime_core.call import NOBODY_ANSWERED, RING_S, Call, _running_for, transfer_target
 from fusion_runtime_core.contract import ToolSpec
 
 DEFAULT_TIMEOUT_S = 10.0
@@ -374,3 +374,32 @@ async def hang_up(call: Call) -> str:
     """
     call.end()
     return "The call ends after your next words: say a short goodbye, nothing else."
+
+
+def transfer_to(number: str, *, when: str = "the caller asks to speak to a person", to: Optional[str] = None,
+                ring_s: int = RING_S, if_no_answer: str = NOBODY_ANSWERED) -> Tool:
+    """A tool that puts the caller through to a person: Agent(tools=[transfer_to("+15550100200")]).
+
+    number        who to ring, with the country code, or a SIP address. Fixed here: the model decides
+                  when, never to whom
+    when          when to use it, for the model
+    to            a name for it, when there are several: transfer_to("+1...", to="billing", when="...")
+    ring_s        how long to let it ring
+    if_no_answer  what the agent says when nobody picks up and the caller comes back to it
+
+    Works on Twilio calls. On any other line the model is told it can't, and to offer to take a message.
+    """
+    target = transfer_target(number)
+    if not isinstance(when, str) or not when.strip():
+        raise ToolError("transfer_to(when=...) says when to use it, such as 'the caller asks for a refund'")
+    name = "transfer_call" if to is None else "transfer_to_" + re.sub(r"[^A-Za-z0-9]+", "_", to).strip("_").lower()
+    whom = "a person" if to is None else to
+
+    async def transfer(call: Call) -> str:
+        if not call.can_transfer:
+            return ("This call can't be transferred: the line doesn't support it. Say that you can't put them "
+                    "through right now, and offer to take a message.")
+        call.transfer(target, ring_s=ring_s, if_no_answer=if_no_answer)
+        return f"They are put through to {whom} after your next words: say you're connecting them, nothing else."
+
+    return _build(transfer, name=name, description=f"Put the caller through to {whom}. Use it when {when.strip()}.")

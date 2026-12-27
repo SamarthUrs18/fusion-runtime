@@ -35,7 +35,12 @@ from fusion_runtime_core.contract.turn import check_wait, check_wait_rules
 from fusion_runtime_core.engine.barge_in import BargeInState
 from fusion_runtime_core.engine.conversation import Conversation
 from fusion_runtime_core.engine.scheduler import ModelScheduler
-from fusion_runtime_core.engine.streaming import PartialTranscript, TurnTranscriber, raise_if_error
+from fusion_runtime_core.engine.streaming import (
+    LiveTranscriber,
+    PartialTranscript,
+    TurnTranscriber,
+    raise_if_error,
+)
 from fusion_runtime_core.engine.text import END_OF_REPLY, REPLY_CUT_OFF, speakable_segments, words
 from fusion_runtime_core.telemetry import SessionTrace, describe_error, tag_stage, telemetry
 from fusion_runtime_core.telemetry.errors import STAGE_ATTR
@@ -669,7 +674,12 @@ class VoiceEngine:
         # Re-transcribe the turn so far as speech arrives (see engine/streaming.py). Turn
         # detection reaches the transcriber through turn_state, to transcribe the last
         # words during a pause and to start the next turn.
-        transcriber = TurnTranscriber(transcribe, pace=self.__dict__.get("transcribe_pace"))
+        if getattr(getattr(self.stt, "capabilities", None), "streaming_input", False):
+            # The model listens as they talk: each piece of audio goes to it once
+            language = getattr(stt_config, "language", None)
+            transcriber = LiveTranscriber(lambda: self.stt.open_stream(language=language, session_id=session_id))
+        else:
+            transcriber = TurnTranscriber(transcribe, pace=self.__dict__.get("transcribe_pace"))
         if turn_state is not None:
             async def finalize():
                 try:
@@ -685,15 +695,16 @@ class VoiceEngine:
             turn_state.start_next_turn = transcriber.reset
             turn_state.next_transcript_s = transcriber.due_s
         stream = transcriber.stream(vad_filtered, reset_signal=stt_reset, on_failure=request_failed)
-        while True:
-            try:
-                result = await stream.__anext__()
-            except StopAsyncIteration:
-                break
-            except Exception as e:
-                raise tag_stage(e, "stt")
-            note(result)
-            yield result
+        async with contextlib.aclosing(stream):  # a live connection ends with the call
+            while True:
+                try:
+                    result = await stream.__anext__()
+                except StopAsyncIteration:
+                    break
+                except Exception as e:
+                    raise tag_stage(e, "stt")
+                note(result)
+                yield result
 
     @staticmethod
     async def _drop_digital_silence(chunks: AsyncIterator[bytes], trace: Optional[SessionTrace] = None
@@ -883,6 +894,9 @@ class VoiceEngine:
         if call is None:
             call = Call()
             call._start(trace.session_id if trace is not None else None)
+        if call._earlier is not None:
+            conversation.carry_on(call._earlier)
+        call._conversation = conversation
         llm_scheduler = self.scheduler("llm")
         tool_specs = tuple(t.spec for t in tools)
         tools_by_name = {t.name: t for t in tools}

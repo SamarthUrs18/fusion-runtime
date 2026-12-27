@@ -438,3 +438,109 @@ async def test_the_end_of_a_reply_goes_out_whole_not_cut():
     media = [base64.b64decode(m["media"]["payload"]) for m in link.websocket.sent if m["event"] == "media"]
     assert len(media) == 3 and all(len(c) == 3200 for c in media)  # padded to a whole chunk
     assert link.websocket.sent[-1]["event"] == "mark"
+
+
+# ---- passing a Twilio call to a person ---------------------------------------------------------
+
+import xml.etree.ElementTree as ET  # noqa: E402
+
+DESK = "+15550100200"
+CALL_SID = "CA" + "1" * 32
+
+
+class TransferringOrchestrator(FakeOrchestrator):
+    seen = []
+
+    async def run_pipeline(self, audio_stream, system_prompt, on_event=None, barge_in=None, trace=None, tools=(),
+                           call=None, greeting=None, greeting_interruptible=True):
+        TransferringOrchestrator.seen.append((call, greeting))
+        call.id, call._conversation = f"s{len(TransferringOrchestrator.seen)}", "what was said"
+        async for _ in audio_stream:
+            yield (np.ones(480, dtype=np.int16) * 3000).tobytes()
+            if call._earlier is None:
+                call.transfer(DESK, ring_s=20, if_no_answer="Nobody's free. A message?")
+            call._ended = True
+            return
+
+
+@pytest.fixture
+def transferring(phone, monkeypatch):
+    client, sink = phone
+    TransferringOrchestrator.seen = []
+    monkeypatch.setattr(server.orchestrator, "__class__", TransferringOrchestrator)
+    server._transferred.clear()
+
+    def twilio_asks(path, **form):
+        params = {**twilio_side.call_parameters(CALL_SID, "+15550100001", "+15550100999"), "CallStatus": "in-progress", **form}
+        url = f"http://testserver/v1/phone/twilio/{path}"
+        return client.post(f"/v1/phone/twilio/{path}", data=params,
+                           headers={"X-Twilio-Signature": twilio_side.sign(TOKEN, url, params)})
+
+    def talk(twiml):
+        from starlette.websockets import WebSocketDisconnect
+
+        _, params, _ = twilio_side.parse_twiml(twiml)
+        with client.websocket_connect("/v1/phone/twilio/stream") as ws:
+            ws.send_text(twilio_side.connected())
+            ws.send_text(twilio_side.start("MZ1", CALL_SID, params))
+            ws.send_text(twilio_side.media("MZ1", mulaw.encode(np.ones(160) * 2000), 3, 1, 20))
+            with pytest.raises(WebSocketDisconnect):
+                while True:
+                    ws.receive_text()
+
+    return client, sink, twilio_asks, talk
+
+
+def test_a_transferred_call_rings_the_person_and_ends_with_them(transferring):
+    client, sink, twilio_asks, talk = transferring
+    first = ring(client).text
+    assert ET.fromstring(first).find("Connect").get("action") == "http://testserver/v1/phone/twilio/next"
+    talk(first)
+    assert sink.named("session.end")[0].attrs["reason"] == "transferred"
+    dial = ET.fromstring(twilio_asks("next").text).find("Dial")
+    assert dial.find("Number").text == DESK and dial.get("timeout") == "20"
+    assert dial.get("action") == "http://testserver/v1/phone/twilio/dialed"
+    over = twilio_asks("dialed", DialCallStatus="completed")
+    assert ET.fromstring(over.text).find("Hangup") is not None and not server._transferred
+    assert DESK not in str([e.attrs for e in sink.events]), "numbers are content: not in the logs by default"
+
+
+@pytest.mark.parametrize("status", ["no-answer", "busy", "failed"])
+def test_nobody_answering_brings_the_caller_back_to_the_agent(transferring, status):
+    client, sink, twilio_asks, talk = transferring
+    talk(ring(client).text)
+    twilio_asks("next")
+    talk(twilio_asks("dialed", DialCallStatus=status).text)
+    (first, _), (again, greeting) = TransferringOrchestrator.seen
+    assert greeting == "Nobody's free. A message?" and again._earlier == "what was said"
+    assert again.caller == first.caller == "+15550100001" and again.can_transfer
+    assert ET.fromstring(twilio_asks("next").text).find("Hangup") is not None  # the second time it just ends
+    assert [e.attrs["reason"] for e in sink.named("session.end")] == ["transferred", "agent_ended"]
+
+
+def test_a_caller_who_hangs_up_while_it_rings_is_forgotten(transferring):
+    client, _, twilio_asks, talk = transferring
+    talk(ring(client).text)
+    twilio_asks("next")
+    gone = twilio_asks("dialed", DialCallStatus="canceled", CallStatus="completed")
+    assert "Stream" not in gone.text and not server._transferred
+
+
+def test_a_call_that_wasnt_transferred_just_ends(transferring):
+    _, _, twilio_asks, _ = transferring
+    assert ET.fromstring(twilio_asks("next").text).find("Hangup") is not None
+
+
+@pytest.mark.parametrize("path", ["next", "dialed"])
+def test_only_twilio_can_say_what_happened_to_a_transfer(transferring, path):
+    client, sink, _, _ = transferring
+    reply = client.post(f"/v1/phone/twilio/{path}", data={"CallSid": CALL_SID, "DialCallStatus": "no-answer"},
+                        headers={"X-Twilio-Signature": "forged"})
+    assert reply.status_code == 403 and "Stream" not in reply.text and sink.named("auth.failed")
+
+
+def test_a_sip_address_is_dialled_as_one():
+    from fusion_runtime_core.call import Transfer
+
+    dial = ET.fromstring(twilio.dial_twiml(Transfer("sip:desk@example.com"), "https://x/y")).find("Dial")
+    assert dial.find("Sip").text == "sip:desk@example.com"

@@ -15,11 +15,16 @@ Options:
     verify        check the endpoint and key while loading (default true)
     max_concurrency  requests in flight at once (default 16)
     extra_body    extra fields merged into every request body, for server-specific
-                  sampling settings (vLLM's top_k or repetition_penalty, for example)
+                  sampling settings (vLLM's top_k or repetition_penalty, for example).
+                  None leaves one of fusion's own out: extra_body={"temperature": None}
     warmup        send one tiny request while loading, so the first caller doesn't pay for the
                   server's first-request work (SGLang compiles on it: 70 s on a 4090). On by default
                   for vLLM, SGLang and llama-server; off for a URL, where it may cost money
     warmup_timeout_s  how long the warm-up may take (default 300)
+
+Some models refuse a setting every request carries: OpenAI's reasoning models take
+max_completion_tokens instead of max_tokens, and no temperature. The refusal says which, so the
+request is made again without it, and so is every later one.
 
 Tool calling uses the OpenAI format: tools go out as `tools`, and the calls
 stream back in pieces (`delta.tool_calls`), which are joined here and handed
@@ -27,10 +32,12 @@ over whole on the last chunk. vLLM needs `--enable-auto-tool-choice` and a
 `--tool-call-parser` for the model; llama-server needs `--jinja`.
 """
 import asyncio
+import contextlib
 import json
 import os
+import re
 from dataclasses import dataclass, field
-from typing import Any, AsyncIterator, Dict, List, Optional, Tuple
+from typing import Any, AsyncIterator, Dict, List, Optional, Set, Tuple
 
 import httpx
 
@@ -57,6 +64,10 @@ OPTIONS = ("model_name", "api_key_env", "timeout_s", "verify", "max_concurrency"
 # Sampling for the warm-up request: fusion-runtime's LLMConfig defaults (a test keeps them in step)
 WARMUP_TEMPERATURE, WARMUP_TOP_P = 0.7, 0.9
 WARMUP_TIMEOUT_S = 300.0
+# Settings a model may refuse, and the words a refusal uses (OpenAI: "Unsupported parameter: 'max_tokens' is
+# not supported with this model", "Unsupported value: 'temperature' does not support 0.7 with this model")
+OPTIONAL_SETTINGS = ("max_tokens", "temperature", "top_p")
+REFUSAL = re.compile(r"unsupported|not supported|does not support|doesn't support|deprecated|unrecognized|not permitted")
 
 
 @dataclass
@@ -110,6 +121,7 @@ class OpenAIHTTPLLM(LLMRuntime):
         self.client: Optional[httpx.AsyncClient] = None
         self.transport: Optional[httpx.AsyncBaseTransport] = None  # tests plug in a fake server here
         self._health = Health("down", "not loaded")
+        self._refused: Set[str] = set()  # settings this model turned out not to take
 
     @property
     def model_name(self) -> Optional[str]:
@@ -163,12 +175,15 @@ class OpenAIHTTPLLM(LLMRuntime):
         # Sampled the way calls are, not greedily: SGLang builds its sampling kernel on the first
         # sampled request, minutes on a fresh machine, and a temperature-0 warm-up skipped it, so the
         # first caller's request timed out instead (pod test, 13 Oct)
-        body = {**(self.spec.options.get("extra_body") or {}), "model": self.model_name,
-                "messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1,
-                "temperature": WARMUP_TEMPERATURE, "top_p": WARMUP_TOP_P}
+        fields = {"messages": [{"role": "user", "content": "Hi"}], "max_tokens": 1,
+                  "temperature": WARMUP_TEMPERATURE, "top_p": WARMUP_TOP_P}
         started = time.perf_counter()
         try:
-            response = await self.client.post("/chat/completions", json=body, timeout=timeout_s)
+            while True:
+                body = self._body(fields)
+                response = await self.client.post("/chat/completions", json=body, timeout=timeout_s)
+                if not self._learn_from(response, body):
+                    break
             if not response.is_success:
                 raise _status_error(response, self.spec.model)
         except AdapterError as e:
@@ -189,6 +204,43 @@ class OpenAIHTTPLLM(LLMRuntime):
         if client is not None:
             await client.aclose()
 
+    def _body(self, fields: Dict[str, Any]) -> Dict[str, Any]:
+        """A request body: extra_body, fusion's fields over it, and without what this model refuses."""
+        extra = self.spec.options.get("extra_body") or {}
+        body = {**extra, "model": self.model_name, **fields}
+        if extra.get("max_completion_tokens") is not None:
+            body.pop("max_tokens", None)
+        elif "max_tokens" in self._refused:
+            body["max_completion_tokens"] = body.pop("max_tokens")
+        for name in OPTIONAL_SETTINGS:
+            if name in self._refused or (name in extra and extra[name] is None):
+                body.pop(name, None)
+        return {name: value for name, value in body.items() if value is not None}
+
+    def _learn_from(self, response: httpx.Response, sent: Dict[str, Any]) -> bool:
+        """Whether the server refused one of fusion's own settings, so that asking again without it can work.
+        The response's body has been read."""
+        if response.status_code not in (400, 422):
+            return False
+        detail = _error_detail(response)
+        if not REFUSAL.search(detail.lower()):
+            return False
+        name = next((n for n in OPTIONAL_SETTINGS if n in sent and re.search(rf"\b{n}\b", detail)), None)
+        if name is None:
+            return False
+        if name in self._refused:  # another call found out while this one was being asked
+            return True
+        self._refused.add(name)
+        from fusion_runtime_core.telemetry import telemetry
+
+        telemetry.emit("llm.setting_refused", stage="llm", model=self.model_name, setting=name, detail=detail[:200],
+                       impact="sent as max_completion_tokens from now on" if name == "max_tokens"
+                       else "left out from now on",
+                       hint="a reasoning model thinks before it answers, and that counts towards max_tokens: for a "
+                            "voice agent, ask for as little of it as the model allows "
+                            '(extra_body={"reasoning_effort": "low"}, or "none" where it has that)' if name == "max_tokens" else None)
+        return True
+
     async def generate(self, request: LLMRequest) -> AsyncIterator[LLMChunk]:
         if not request.messages:
             raise InvalidRequest("messages must not be empty")
@@ -196,9 +248,7 @@ class OpenAIHTTPLLM(LLMRuntime):
         if self.client is None:
             raise RuntimeFailure("runtime not loaded")
 
-        body: Dict = {
-            **(self.spec.options.get("extra_body") or {}),
-            "model": self.model_name,
+        fields: Dict = {
             "messages": [_message(m) for m in request.messages],
             "max_tokens": request.max_tokens,
             "temperature": request.temperature,
@@ -206,12 +256,26 @@ class OpenAIHTTPLLM(LLMRuntime):
             "stream": True,
         }
         if request.stop:
-            body["stop"] = list(request.stop)
+            fields["stop"] = list(request.stop)
         if request.tools:
-            body["tools"] = [{"type": "function", "function": {
+            fields["tools"] = [{"type": "function", "function": {
                 "name": t.name, "description": t.description, "parameters": t.parameters}} for t in request.tools]
-            body["tool_choice"] = "auto"
+            fields["tool_choice"] = "auto"
 
+        while True:  # again only when the model refused a setting: at most once for each of them
+            refused = False
+            async with contextlib.aclosing(self._stream(request, fields)) as chunks:
+                async for chunk in chunks:
+                    if chunk is None:
+                        refused = True
+                        break
+                    yield chunk
+            if not refused:
+                return
+
+    async def _stream(self, request: LLMRequest, fields: Dict[str, Any]) -> AsyncIterator[Optional[LLMChunk]]:
+        """One request's chunks, or a single None when it has to be made again without a refused setting."""
+        body = self._body(fields)
         loop = asyncio.get_running_loop()
         try:
             async with self.client.stream("POST", "/chat/completions", json=body) as response:
@@ -225,6 +289,9 @@ class OpenAIHTTPLLM(LLMRuntime):
                 request.cancel.add_callback(close_on_cancel)
                 if not response.is_success:
                     await response.aread()
+                    if self._learn_from(response, body):
+                        yield None
+                        return
                     raise _status_error(response, self.spec.model)
                 produced = 0
                 calls = _ToolCallParts()
@@ -331,14 +398,20 @@ def _last_chunk(text: str, finish_reason: str, calls: _ToolCallParts, produced: 
                     usage={"completion_tokens": produced})
 
 
-def _status_error(response: httpx.Response, url: str) -> AdapterError:
+def _error_detail(response: httpx.Response) -> str:
+    """What the server says went wrong: OpenAI's {"error": {"message"}}, ElevenLabs' {"detail": {"message"}}, or text."""
     try:
-        detail = response.json().get("error") or response.text
+        body = response.json()
+        detail = body.get("error") or body.get("detail") or response.text
         if isinstance(detail, dict):
             detail = detail.get("message") or detail
     except (ValueError, AttributeError):
         detail = response.text
-    detail = str(detail)[:300]
+    return str(detail)[:300]
+
+
+def _status_error(response: httpx.Response, url: str) -> AdapterError:
+    detail = _error_detail(response)
     status = response.status_code
     if status in (401, 403):
         return AuthFailed(f"{url} rejected the API key ({status}): {detail}")

@@ -74,7 +74,7 @@ def test_the_example_file_only_lists_variables_that_exist():
     text = Path(__file__).resolve().parent.parent.joinpath(".env.example").read_text()
     named = {m.group(1) for m in re.finditer(r"^#?\s*([A-Z][A-Z0-9_]+)=", text, re.M)}
     known = {
-        "HF_TOKEN", "OPENAI_API_KEY",  # secrets read by the runtimes and the downloader
+        "HF_TOKEN", "OPENAI_API_KEY", "DEEPGRAM_API_KEY", "ELEVENLABS_API_KEY", "SARVAM_API_KEY",  # secrets read by the runtimes and the downloader
         "FUSION_AGENT", "FUSION_CONFIG", "FUSION_MODEL_DIR", "FUSION_AUTO_DOWNLOAD",
         "FUSION_TURN_WAIT_MS", "FUSION_INTERRUPT_AFTER_MS", "FUSION_TURN_DETECTOR",
         "FUSION_LLM_URL", "FUSION_LLM_MODEL", "FUSION_LLM_API_KEY_ENV",

@@ -43,6 +43,7 @@ class FakeServer:
         self.words, self.step_s, self.key, self.status, self.models = list(words), step_s, key, status, models
         self.bodies = []
         self.auth_headers = []
+        self.refuses = {}  # setting: what the server says when it's sent
 
     def handler(self, request: httpx.Request) -> httpx.Response:
         self.auth_headers.append(request.headers.get("authorization"))
@@ -55,6 +56,9 @@ class FakeServer:
             return httpx.Response(self.status, json={"error": {"message": "nope"}}, headers=headers)
         body = json.loads(request.content)
         self.bodies.append(body)
+        for setting, message in self.refuses.items():
+            if setting in body:
+                return httpx.Response(400, json={"error": {"message": message, "code": "unsupported_parameter"}})
         words = self.words[: body.get("max_tokens") or len(self.words)]
         step_s = self.step_s
 
@@ -107,6 +111,60 @@ async def test_streams_text_and_sends_the_request_as_given():
     assert server.auth_headers[-1] is None  # no key configured: none sent
     assert rt.capabilities.decodes_on_demand is False
     await rt.close()
+
+
+REASONING_MODEL = {  # OpenAI's own words
+    "max_tokens": "Unsupported parameter: 'max_tokens' is not supported with this model. "
+                  "Use 'max_completion_tokens' instead.",
+    "temperature": "Unsupported value: 'temperature' does not support 0.7 with this model. "
+                   "Only the default (1) value is supported.",
+    "top_p": "Unsupported parameter: 'top_p' is not supported with this model."}
+
+
+@pytest.mark.parametrize("warmup", [False, True])
+async def test_a_model_that_refuses_a_setting_is_asked_again_without_it(warmup):
+    server = FakeServer()
+    server.refuses = REASONING_MODEL
+    rt = runtime(server, warmup=warmup)
+    await rt.load()
+    assert "".join([c.text async for c in rt.generate(request(max_tokens=50))]) == "We open at nine."
+    answered = server.bodies[-1]
+    assert answered["max_completion_tokens"] == 50 and not set(REASONING_MODEL) & set(answered)
+    asked = len(server.bodies)
+    assert [c async for c in rt.generate(request())]  # it remembers: one request
+    assert len(server.bodies) == asked + 1
+
+
+async def test_calls_at_once_all_get_past_a_refused_setting():
+    server = FakeServer()
+    server.refuses = REASONING_MODEL
+    rt = runtime(server)
+    await rt.load()
+
+    async def reply():
+        return "".join([c.text async for c in rt.generate(request())])
+
+    assert await asyncio.gather(*(reply() for _ in range(5))) == ["We open at nine."] * 5
+
+
+async def test_other_refusals_are_reported_not_retried():
+    server = FakeServer()
+    server.refuses = {"max_tokens": "max_tokens is too large: 9000. This model takes at most 4096."}
+    rt = runtime(server)
+    await rt.load()
+    with pytest.raises(InvalidRequest, match="too large"):
+        [c async for c in rt.generate(request(max_tokens=9000))]
+    assert len(server.bodies) == 1
+
+
+async def test_extra_body_can_leave_out_a_setting_or_bring_its_own_limit():
+    server = FakeServer()
+    rt = runtime(server, extra_body={"temperature": None, "max_completion_tokens": 700, "reasoning_effort": "low"})
+    await rt.load()
+    [c async for c in rt.generate(request(max_tokens=50))]
+    body = server.bodies[0]
+    assert "temperature" not in body and "max_tokens" not in body
+    assert body["max_completion_tokens"] == 700 and body["reasoning_effort"] == "low" and "top_p" in body
 
 
 async def test_key_comes_from_the_named_environment_variable(monkeypatch):

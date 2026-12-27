@@ -33,9 +33,11 @@ from fusion_runtime_core.contract.llm import (
     ToolSpec,
 )
 from fusion_runtime_core.contract.stt import (
+    NoAnswer,
     STTRequest,
     STTResult,
     STTRuntime,
+    STTStream,
     TranscribePace,
     Transcript,
 )

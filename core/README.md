@@ -117,6 +117,7 @@ echo-cancelled stream, and `audio.echo_canceller` is the canceller alone, for au
 | The conversation loop itself, given its speech models and a brain | `fusion_runtime_core.VoiceEngine` |
 | Bring your own brain: any agent function, or a LangGraph graph, as the LLM | `fusion_runtime_core.BrainLLM`, `.LangGraphBrain` |
 | Speech models: list, download with progress, cancel, delete, open (`[speech]`) | `fusion_runtime_core.Models` |
+| Speech services: Deepgram, ElevenLabs, Sarvam (`[speech]`) | `fusion_runtime_core.hosted_stt`, `.hosted_tts` |
 | Plug-in contracts for speech-to-text, text-to-speech, LLM and turn detector | `fusion_runtime_core.contract` |
 | Telemetry: structured events and per-turn timelines | `fusion_runtime_core.telemetry` |
 
@@ -263,6 +264,17 @@ A plain `def` works too and runs on a worker thread. Text-to-speech can return a
 once or yield it in pieces of any size; either way it's sent on 100 ms at a time, so talking over the agent
 stops it quickly. A function that raises fails only that request, and the conversation goes on.
 `transcribe` may take `language=`, and `synthesize` may take `voice=` and `speed=`.
+
+**Speech services.** Deepgram, ElevenLabs and Sarvam are built in (`[speech]`), with the key in the
+environment. Audio and text then go to that service:
+
+```python
+voice = Voice(brain=brain, stt="deepgram:nova-3", language="en",
+              tts=hosted_tts("elevenlabs:eleven_flash_v2_5", voice="<voice id>"))
+```
+
+`hosted_stt()` and `hosted_tts()` take a service's settings. A runtime of your own can listen live
+too: implement `open_stream` (`fusion_runtime_core.contract.STTStream`) and set `streaming_input=True`.
 
 **Speech models on the machine.** With `[speech]` installed, `Models` lists the speech models,
 downloads them, and opens one for the engine. It's built for an app's model picker:

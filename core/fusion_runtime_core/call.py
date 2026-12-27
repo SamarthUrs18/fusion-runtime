@@ -1,4 +1,4 @@
-"""One conversation, as your code sees it: who is calling, and how to end the call.
+"""One conversation, as your code sees it: who is calling, and how to end the call or pass it on.
 
 A tool asks for it with a parameter typed `Call`, which the model never sees:
 
@@ -16,14 +16,49 @@ brain, such as a LangGraph tool, can ask for `current_call()`.
 heard. If the person talks over that, they have more to say: the call goes on. For an agent made
 of a prompt and a model, `tools=[hang_up]` lets the model do it.
 
+`call.transfer("+15550100200")` ends it the same way and then puts the caller through to a person,
+where the line can do that (`call.can_transfer`: Twilio calls can). If nobody answers, the caller
+comes back to the agent, which still knows what was said. `tools=[transfer_to("+15550100200")]`
+lets the model do it.
+
 An app says who is calling with `voice.run(mic, call=Call(info={"user_id": 42}))`, and can end the
 conversation from its own code with the same object.
 """
 import asyncio
 import contextlib
+import re
 import time
 from contextvars import ContextVar
+from dataclasses import dataclass
 from typing import Any, Dict, Iterator, Mapping, Optional
+
+RING_S = 25  # how long a person's phone rings before the caller comes back to the agent
+NOBODY_ANSWERED = "I'm sorry, nobody could take your call just now. Can I take a message?"
+
+
+class CantTransfer(RuntimeError):
+    """This line can't put the caller through to someone else (a browser, an app, Exotel, Plivo)."""
+
+
+@dataclass(frozen=True)
+class Transfer:
+    """Where a call goes when the agent's part of it is over."""
+
+    to: str  # +15550100200, or sip:name@host
+    ring_s: int = RING_S
+    if_no_answer: str = NOBODY_ANSWERED  # what the agent says when the caller comes back
+
+
+def transfer_target(to: str) -> str:
+    """A phone number in international form, or a SIP address, as phone providers take it."""
+    if isinstance(to, str):
+        if re.fullmatch(r"sips?:[^\s@<>]+@[^\s@<>]+", to.strip()):
+            return to.strip()
+        number = re.sub(r"[\s().-]", "", to)
+        if re.fullmatch(r"\+[1-9]\d{6,14}", number):
+            return number
+    raise ValueError("a call is transferred to a number with its country code, such as '+15550100200', "
+                     "or to a SIP address, such as 'sip:desk@example.com'")
 
 
 class Call:
@@ -37,15 +72,21 @@ class Call:
     provider_id  the phone provider's own id for the call (Twilio's CallSid)
     info         anything of yours: a user id, a plan. Tools and brains can read and change it, and
                  it lasts as long as the call
+    can_transfer whether this line can put the caller through to someone else
     id           the conversation's id, set when it starts: `session_id` in the logs
     """
 
     def __init__(self, caller: Optional[str] = None, called: Optional[str] = None, *, via: str = "app",
-                 provider_id: Optional[str] = None, info: Optional[Mapping[str, Any]] = None) -> None:
+                 provider_id: Optional[str] = None, info: Optional[Mapping[str, Any]] = None,
+                 can_transfer: bool = False) -> None:
         self.caller, self.called = caller or None, called or None
         self.via, self.provider_id = via, provider_id or None
         self.info: Dict[str, Any] = dict(info or {})
+        self.can_transfer = can_transfer
         self.id: Optional[str] = None
+        self._transfer: Optional[Transfer] = None
+        self._conversation: Any = None  # what was said, kept by the engine
+        self._earlier: Any = None  # and what was said before a transfer nobody answered
         self._asked_at: Optional[float] = None  # time.monotonic() end() was called
         self._ended = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None
@@ -65,6 +106,32 @@ class Call:
             with contextlib.suppress(RuntimeError):  # the app has stopped its event loop: nothing to end
                 self._loop.call_soon_threadsafe(self._wake.set)
 
+    def transfer(self, to: str, *, ring_s: int = RING_S, if_no_answer: str = NOBODY_ANSWERED) -> None:
+        """Put the caller through to `to`, after what the agent is saying now.
+
+        to            a number with its country code ("+15550100200"), or a SIP address. Never take it
+                      from the caller or from the model: they could ring any number on your bill
+        ring_s        how long to let it ring
+        if_no_answer  what the agent says when nobody picks up and the caller comes back
+
+        Raises CantTransfer if this line can't (see `can_transfer`), ValueError for a bad number. As
+        with end(), talking over the agent's last words takes it back.
+        """
+        target = transfer_target(to)
+        if not 5 <= ring_s <= 600:
+            raise ValueError(f"ring_s is 5 to 600 seconds, not {ring_s!r}")
+        if not self.can_transfer:
+            raise CantTransfer(f"a call over {self.via!r} can't be transferred: only Twilio calls can, so far")
+        if self._ended:
+            return
+        self._transfer = Transfer(target, int(ring_s), if_no_answer)
+        self.end()
+
+    @property
+    def transferring_to(self) -> Optional[Transfer]:
+        """Where the call is going, once transfer() was called."""
+        return self._transfer
+
     @property
     def ending(self) -> bool:
         """end() was called, and the agent's last words are still being said."""
@@ -81,6 +148,13 @@ class Call:
 
     # ---- the engine's side
 
+    def _back_to_the_agent(self) -> "Call":
+        """The same caller again, after a transfer nobody answered: a new conversation that remembers this one."""
+        again = Call(self.caller, self.called, via=self.via, provider_id=self.provider_id, info=self.info,
+                     can_transfer=self.can_transfer)
+        again._earlier = self._conversation
+        return again
+
     def _start(self, session_id: Optional[str]) -> None:
         if self.id is not None:
             raise ValueError("this Call has already been used: each conversation needs its own")
@@ -90,7 +164,7 @@ class Call:
             self._wake.set()
 
     def _go_on(self) -> None:
-        self._asked_at = None
+        self._asked_at = self._transfer = None
         if self._wake is not None:
             self._wake.clear()
 

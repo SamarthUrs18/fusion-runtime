@@ -45,11 +45,14 @@ in front:
     "hf:Systran/faster-whisper-small"          a Hugging Face model
     "vllm:hf:mistralai/Mistral-7B-Instruct"    that model, served by vLLM
     "http://localhost:8000/v1"                 an OpenAI-compatible endpoint
+    "deepgram:nova-3", "elevenlabs:...", "sarvam:..."   a speech service, with its key in the environment
 
 Settings the runtime's config already knows (`max_tokens`, `voice`, `n_ctx`,
 ...) are applied to it; anything else is handed to that runtime untouched, so a
 new engine flag needs no change here.
 """
+import contextlib
+import importlib
 import importlib.util
 import os
 import sys
@@ -57,13 +60,15 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
+from fusion_runtime_core.contract import InvalidRequest
 from fusion_runtime_core.contract.turn import check_wait_rules
+from fusion_runtime_core.runtimes.hosted import SERVICES, own_names
 
 DEFAULT_PROMPT = "You are a helpful voice assistant. Answer briefly."
 
 # Runtimes that can appear in front of a model reference ("vllm:hf:org/repo").
 # "module:Class" works too, for plugins.
-KNOWN_RUNTIMES = ("llama_cpp", "ctranslate2", "onnx", "openai_http", "vllm", "sglang", "llama_server")
+KNOWN_RUNTIMES = ("llama_cpp", "ctranslate2", "onnx", "openai_http", "vllm", "sglang", "llama_server", *SERVICES)
 
 
 MAX_GREETING_CHARS = 400
@@ -126,7 +131,7 @@ class Stage:
         if self.runtime:
             return self.runtime, self.ref
         prefix, _, rest = self.ref.partition(":")
-        if rest and prefix in KNOWN_RUNTIMES:
+        if (rest or prefix in SERVICES) and prefix in KNOWN_RUNTIMES:
             return prefix, rest
         if rest and "." in prefix and "/" not in rest and ":" not in rest:
             return self.ref, ""  # "module:Class": the whole thing names the runtime
@@ -358,7 +363,15 @@ class Agent:
             updates: Dict[str, Any] = {}
             if model is not None:
                 runtime, ref = model.split()
-                fields, options = _split_settings(model.options, stage_config)
+                given = model.options
+                if runtime in SERVICES:
+                    try:
+                        given = own_names(runtime, given)
+                    except InvalidRequest as e:
+                        raise AgentError(str(e)) from None
+                    if stage == "tts":
+                        given = {"voice": "", **given}  # not the profile's: that's a Kokoro voice
+                fields, options = _split_settings(given, stage_config)
                 updates.update(model=ref, runtime=runtime, options=options, **fields)
             if self.language is not None and stage in ("stt", "tts"):
                 updates["language"] = self.language
@@ -436,6 +449,18 @@ def _split_settings(options: Mapping[str, Any], stage_config) -> tuple:
     return fields, {k: v for k, v in options.items() if k not in known}
 
 
+def _import_neighbours(module) -> None:
+    """Import runtimes of the agent's own, TTS(..., runtime="my_voice:MyTTS"), while its folder can be
+    imported from: they're loaded by name later, when it can't. One that fails is reported then."""
+    for agent in [value for value in vars(module).values() if isinstance(value, Agent)]:
+        stages = [agent.stt, agent.llm, agent.tts, agent.turns.detector if agent.turns is not None else None]
+        for stage in stages:
+            name, colon, _ = ((stage.runtime or stage.ref) if stage is not None else "").partition(":")
+            if colon and name.isidentifier() and name not in KNOWN_RUNTIMES and name != "hf":
+                with contextlib.suppress(ImportError):
+                    importlib.import_module(name)
+
+
 def load_agent(path: Union[str, Path]) -> Agent:
     """Run an agent file and return the Agent it defines.
 
@@ -463,6 +488,7 @@ def load_agent(path: Union[str, Path]) -> Agent:
         sys.path.insert(0, added_path)
     try:
         spec.loader.exec_module(module)
+        _import_neighbours(module)
     except AgentError:
         raise
     except Exception as e:

@@ -38,6 +38,7 @@ from fusion_runtime_core.contract.tts import TTSRuntime
 from fusion_runtime_core.contract.turn import TurnDetector, WaitRule, check_wait_rules
 from fusion_runtime_core.engine.barge_in import BargeInState
 from fusion_runtime_core.engine.orchestrator import VoiceEngine
+from fusion_runtime_core.runtimes.hosted import open_service, split_service
 from fusion_runtime_core.telemetry import describe_error, telemetry
 
 # What on() can listen for. The engine's own events are described in VoiceEngine.run_pipeline.
@@ -90,8 +91,10 @@ class Voice:
 
     brain      your agent: `async def brain(messages)` yielding text, or a compiled LangGraph graph.
                A BrainLLM or any LLMRuntime works too.
-    stt, tts   a model's name ("whisper-tiny.en", "kokoro-v1.0": see Models().list()), or a runtime
-               of your own, such as FunctionSTT(fn) and FunctionTTS(fn, sample_rate=...)
+    stt, tts   a model's name ("whisper-tiny.en", "kokoro-v1.0": see Models().list()), a speech
+               service's ("deepgram:nova-3", "elevenlabs:eleven_flash_v2_5", "sarvam:saaras:v4"; its key
+               is read from the environment, and hosted_stt() / hosted_tts() take its settings), or a
+               runtime of your own, such as FunctionSTT(fn) and FunctionTTS(fn, sample_rate=...)
     voice      a named tts model's voice, e.g. "af_heart"
     language   the language people speak, for a named stt model, e.g. "en"; None detects it
     greeting   said first in every conversation
@@ -140,6 +143,8 @@ class Voice:
             return given
         if not isinstance(given, str):
             raise TypeError(f"{stage}= is a model's name or a runtime such as {example}, not {type(given).__name__}")
+        if split_service(given) is not None:
+            return open_service(stage, given, **options)
         info = self._models.get(given)  # raises for a name that isn't in the catalog
         if info.stage != stage:
             raise ValueError(f"{given} is a {info.stage} model: pass it as {info.stage}=")

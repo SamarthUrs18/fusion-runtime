@@ -165,9 +165,13 @@ class LangGraphBrain:
 
     def _start(self, call: _Call, turn: BrainTurn, messages: List[Message],
                config: Dict[str, Any]) -> Tuple[Any, Dict[str, Any]]:
-        """Run the user's new words from `config`. On an empty thread the system message goes first."""
+        """Run the user's new words from `config`. On an empty thread the system message goes first, and
+        what was said before it: the caller came back from a transfer that nobody answered."""
         self._remember(call, turn, _Before(config))
-        new = messages[-1:] if _checkpoint_of(config) else [*_system(messages), *messages[-1:]]
+        new = messages[-1:]
+        if not _checkpoint_of(config):
+            said = [m for m in messages[:-1] if m.role in ("user", "assistant") and m.content]
+            new = [*_system(messages), *said, *new]
         return {self.messages_key: _as_dicts(new)}, self._merged(config)
 
     async def _rebuild(self, call: _Call, before: _Before, heard: List[Message],

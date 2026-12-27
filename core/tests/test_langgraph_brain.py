@@ -449,3 +449,12 @@ async def test_questions_that_cant_be_asked_say_why():
     graph, _ = approval_graph(None)
     with pytest.raises(RuntimeError, match="checkpointer"):
         await reply(LangGraphBrain(graph), [user("Hi")], "t1")
+
+
+async def test_a_caller_back_from_a_transfer_is_not_a_stranger():
+    """A new conversation, so a new thread, that starts with what was said before the transfer."""
+    llm = model("Noted.")
+    brain = LangGraphBrain(chat_graph(llm, InMemorySaver()))
+    await reply(brain, [user("I want a refund"), said("Connecting you."), user("tell them it's urgent")], "t1", session="b")
+    messages, _ = await thread_messages(brain, "b")
+    assert [text for _, text in messages] == ["I want a refund", "Connecting you.", "tell them it's urgent", "Noted."]

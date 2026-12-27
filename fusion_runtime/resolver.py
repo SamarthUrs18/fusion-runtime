@@ -49,6 +49,7 @@ from fusion_runtime.contract.common import (
     Stage,
     UnsupportedModel,
 )
+from fusion_runtime_core.runtimes.hosted import SERVICES, check_service
 
 # Which stages each built-in runtime serves.
 RUNTIME_STAGES: Dict[str, Tuple[str, ...]] = {
@@ -56,6 +57,7 @@ RUNTIME_STAGES: Dict[str, Tuple[str, ...]] = {
     "ctranslate2": ("stt",),
     "onnx": ("tts",),
     "openai_http": ("llm", "stt", "tts"),
+    **{name: tuple(service.runtimes) for name, service in SERVICES.items()},
 }
 
 # Servers named as a runtime: they speak the OpenAI API, so openai_http talks to them.
@@ -75,6 +77,8 @@ _RUNTIME_OPTIONS = {
     ("tts", "openai_http"): "fusion_runtime.runtimes.openai_http.tts",
     "ctranslate2": "fusion_runtime.runtimes.ctranslate2.stt",
     "onnx": "fusion_runtime.runtimes.onnx.tts",
+    **{(stage, name): target.partition(":")[0]
+       for name, service in SERVICES.items() for stage, target in service.runtimes.items()},
 }
 # Engine flags people reach for by their engine name; fusion's own names are in llm_server.LAUNCH_OPTIONS
 _SERVER_LAUNCH_SETTINGS = {
@@ -92,7 +96,7 @@ class ResolvedModel:
     """Everything known about a model before loading it."""
 
     spec: ModelSpec
-    source: str  # "catalog" | "path" | "huggingface" | "url" | "plugin"
+    source: str  # "catalog" | "path" | "huggingface" | "url" | "service" | "plugin"
     format: Optional[str]  # "gguf" | "ctranslate2" | "onnx" | "http" | None (plugin-defined)
     catalog_id: Optional[str] = None
     languages: Optional[Tuple[str, ...]] = None  # None = many / unknown
@@ -129,7 +133,7 @@ def resolve(
     if stage not in STAGES:
         raise InvalidRequest(f"stage must be one of {', '.join(STAGES)}, got {stage!r}")
     ref = (ref or "").strip()
-    if not ref:
+    if not ref and runtime not in SERVICES:
         raise InvalidRequest(f"no {stage} model given")
     options = dict(options or {})
     if root is None:
@@ -139,6 +143,9 @@ def resolve(
 
     if runtime in SERVED_RUNTIMES:
         return _served(stage, runtime, ref, family, options)
+    if runtime in SERVICES:
+        check_service(runtime, stage, ref)
+        return ResolvedModel(ModelSpec(stage, runtime, ref, family, options), "service", "http")
     if ref.startswith(("http://", "https://")):
         chosen = runtime or "openai_http"
         _check_runtime_stage(chosen, stage, ref)

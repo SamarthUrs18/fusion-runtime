@@ -29,6 +29,8 @@ _EXPORTS = {
     "NumbersReadOut": "fusion_runtime_core.turns.numbers",
     "FunctionSTT": "fusion_runtime_core.speech",
     "FunctionTTS": "fusion_runtime_core.speech",
+    "hosted_stt": "fusion_runtime_core.runtimes.hosted",
+    "hosted_tts": "fusion_runtime_core.runtimes.hosted",
     "Models": "fusion_runtime_core.models",
     "SteadyPace": "fusion_runtime_core.turns.pace",
     "TranscribePace": "fusion_runtime_core.contract.stt",
@@ -41,6 +43,7 @@ _EXPORTS = {
     "tool": "fusion_runtime_core.tools",
     "Tool": "fusion_runtime_core.tools",
     "hang_up": "fusion_runtime_core.tools",
+    "transfer_to": "fusion_runtime_core.tools",
     "Call": "fusion_runtime_core.call",
     "current_call": "fusion_runtime_core.call",
 }

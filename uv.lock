@@ -624,6 +624,7 @@ speech = [
     { name = "httpx" },
     { name = "huggingface-hub" },
     { name = "kokoro-onnx" },
+    { name = "websockets" },
 ]
 
 [package.metadata]
@@ -640,6 +641,7 @@ requires-dist = [
     { name = "pytest", marker = "extra == 'dev'", specifier = ">=8.0" },
     { name = "pytest-asyncio", marker = "extra == 'dev'", specifier = ">=0.23" },
     { name = "sounddevice", marker = "extra == 'audio'", specifier = ">=0.4.6" },
+    { name = "websockets", marker = "extra == 'speech'", specifier = ">=13.0" },
 ]
 provides-extras = ["speech", "audio", "dev"]
 

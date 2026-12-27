@@ -13,7 +13,10 @@
    agent's audio back the same way. Twilio plays what it's sent in order and echoes each `mark`
    once the audio before it has played: that's how fusion knows the caller is still hearing the
    agent, which interruption depends on. `clear` drops everything not yet played. `stop`, or
-   fusion closing the socket, ends the call.
+   fusion closing the socket, ends the stream.
+3. Twilio then asks what's next (the <Connect>'s action, WEBHOOK_PATH/next). Usually: hang up. If
+   the agent transferred the call: <Dial> a person. When that ends, Twilio says how
+   (WEBHOOK_PATH/dialed): nobody answered means the caller is connected to the agent again.
 
 The protocol is Twilio's, documented at twilio.com/docs/voice/media-streams; this is our own
 implementation of it.
@@ -26,14 +29,17 @@ import json
 from dataclasses import dataclass, field
 from typing import Any, Dict, Mapping, Optional
 from urllib.parse import urlsplit, urlunsplit
-from xml.sax.saxutils import quoteattr
+from xml.sax.saxutils import escape, quoteattr
 
 from fusion_runtime.phone.link import MULAW, NotThisProvider, PhoneLink
 from fusion_runtime.security.keys import Principal
+from fusion_runtime_core.call import Transfer
 
 AUTH_TOKEN_ENV = "FUSION_TWILIO_AUTH_TOKEN"  # the account's auth token: Twilio signs every webhook with it
 WEBHOOK_PATH = "/v1/phone/twilio"
 STREAM_PATH = "/v1/phone/twilio/stream"
+NEXT_PATH = "/v1/phone/twilio/next"  # the stream is over: what now?
+DIALED_PATH = "/v1/phone/twilio/dialed"  # a transfer is over: how did it go?
 PHONE_RATE = 8000
 START_TIMEOUT_S = 10.0
 
@@ -80,17 +86,32 @@ def stream_url(webhook_url: str) -> str:
     return urlunsplit((scheme, parts.netloc, STREAM_PATH, "", ""))
 
 
-def connect_twiml(url: str, parameters: Mapping[str, str]) -> str:
-    """TwiML that connects the call to our stream; it ends when the stream does."""
+def server_url(webhook_url: str, path: str) -> str:
+    """Another address of this server, on the host Twilio called."""
+    parts = urlsplit(webhook_url)
+    return urlunsplit((parts.scheme, parts.netloc, path, "", ""))
+
+
+def connect_twiml(url: str, parameters: Mapping[str, str], action: Optional[str] = None) -> str:
+    """TwiML that connects the call to our stream. When the stream ends, Twilio asks `action` what's next."""
     params = "".join(f"<Parameter name={quoteattr(k)} value={quoteattr(str(v))}/>" for k, v in parameters.items())
     return ('<?xml version="1.0" encoding="UTF-8"?>'
-            f"<Response><Connect><Stream url={quoteattr(url)}>{params}</Stream></Connect></Response>")
+            f"<Response><Connect{f' action={quoteattr(action)}' if action else ''}><Stream url={quoteattr(url)}>{params}</Stream></Connect></Response>")
+
+
+def dial_twiml(transfer: Transfer, action: str) -> str:
+    """Ring a person and join them to the call; `action` is told how it went."""
+    to = escape(transfer.to)
+    person = f"<Sip>{to}</Sip>" if to.startswith("sip") else f"<Number>{to}</Number>"
+    return ('<?xml version="1.0" encoding="UTF-8"?>'
+            f'<Response><Dial timeout="{transfer.ring_s}" action={quoteattr(action)}>{person}</Dial></Response>')
+
+
+HANGUP_TWIML = '<?xml version="1.0" encoding="UTF-8"?><Response><Hangup/></Response>'
 
 
 def refuse_twiml(message: str) -> str:
     """Said to the caller when fusion can't take the call (at capacity), then hang up."""
-    from xml.sax.saxutils import escape
-
     return f'<?xml version="1.0" encoding="UTF-8"?><Response><Say>{escape(message)}</Say><Hangup/></Response>'
 
 
@@ -137,6 +158,7 @@ class TwilioLink(PhoneLink):
     """A phone call on Twilio Media Streams: 8 kHz μ-law, marks, clear."""
 
     kind = "twilio"
+    can_transfer = True
 
     def __init__(self, websocket, start: Start, pipeline_rate: int, reply_rate: int):
         super().__init__(websocket, start.call_sid, start.stream_sid, line_rate=PHONE_RATE, encoding=MULAW,

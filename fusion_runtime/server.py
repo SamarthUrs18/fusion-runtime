@@ -8,6 +8,7 @@ import os
 import platform
 import time
 import uuid
+from collections import OrderedDict
 from pathlib import Path
 from typing import Optional
 
@@ -675,9 +676,8 @@ def _request_url(request) -> str:
     return f"{public}{request.url.path}{query}"
 
 
-@app.post(twilio.WEBHOOK_PATH, include_in_schema=False)
-async def twilio_incoming_call(request: Request):
-    """A call to a Twilio number whose voice URL points here: check it's Twilio, connect it to the stream."""
+async def _from_twilio(request: Request):
+    """Twilio's form, once its signature is checked; or the response that refuses the request."""
     secret = os.getenv(twilio.AUTH_TOKEN_ENV, "").strip()
     if not secret:
         telemetry.emit("phone.not_configured", level="error", stage="server", provider="twilio",
@@ -692,7 +692,7 @@ async def twilio_incoming_call(request: Request):
     form = {k: str(v) for k, v in (await request.form()).items()}
     url = _request_url(request)
     if not twilio.valid_signature(secret, url, form, request.headers.get("x-twilio-signature")):
-        telemetry.emit("auth.failed", level="warning", stage="server", path=twilio.WEBHOOK_PATH,
+        telemetry.emit("auth.failed", level="warning", stage="server", path=request.url.path,
                        client=_client_host(request), reason="the Twilio signature didn't match",
                        checked_url=url, signed=bool(request.headers.get("x-twilio-signature")),
                        params=",".join(sorted(form)),  # names only: the values hold the caller's number
@@ -701,19 +701,79 @@ async def twilio_incoming_call(request: Request):
             auth_failures.check(_rate_address(request))
         return JSONResponse(status_code=403, content={"error": {"code": "auth_failed",
                                                                 "message": "not a request from Twilio"}})
+    return form
+
+
+def _connect_twilio(form: dict, url: str, **parameters: str) -> Response:
+    """TwiML that connects this call to an agent, or says all lines are busy."""
     if slots.in_use >= limits.max_sessions:  # say so on the line, rather than connect and drop the call
         telemetry.emit("session.rejected", level="warning", stage="server", reason="server_full",
                        transport="twilio", call_sid=form.get("CallSid"))
         return Response(twilio.refuse_twiml("Sorry, all our lines are busy. Please call again in a moment."),
                         media_type="text/xml")
     token = auth.tokens.mint(twilio.PRINCIPAL).token
-    telemetry.emit("phone.incoming", stage="server", provider="twilio", call_sid=form.get("CallSid"),
-                   **telemetry.content(form.get("From"), "caller"))
     return Response(twilio.connect_twiml(twilio.stream_url(url), {
-        "token": token, "call_sid": form.get("CallSid", ""),
+        "token": token, "call_sid": form.get("CallSid", ""), **parameters,
         # back to us on the stream, for the agent's tools; signed by Twilio above
         **{name: form[field][:256] for name, field in (("caller", "From"), ("called", "To")) if form.get(field)},
-    }), media_type="text/xml")
+    }, action=twilio.server_url(url, twilio.NEXT_PATH)), media_type="text/xml")
+
+
+@app.post(twilio.WEBHOOK_PATH, include_in_schema=False)
+async def twilio_incoming_call(request: Request):
+    """A call to a Twilio number whose voice URL points here: check it's Twilio, connect it to the stream."""
+    form = await _from_twilio(request)
+    if isinstance(form, Response):
+        return form
+    telemetry.emit("phone.incoming", stage="server", provider="twilio", call_sid=form.get("CallSid"),
+                   **telemetry.content(form.get("From"), "caller"))
+    return _connect_twilio(form, _request_url(request))
+
+
+# Calls being passed to a person, by the provider's call id: the Call the agent transferred. In this
+# process only, so with several servers behind one number, a call's requests must reach the same one.
+_transferred: "OrderedDict[str, Call]" = OrderedDict()
+MAX_TRANSFERRED, TRANSFERRED_S = 1000, 4 * 3600  # Twilio's longest call
+
+
+def _pass_on(call: Call) -> None:
+    _transferred[call.provider_id or ""] = call
+    while len(_transferred) > MAX_TRANSFERRED or (
+            time.monotonic() - next(iter(_transferred.values()))._asked_at > TRANSFERRED_S):
+        _transferred.popitem(last=False)
+    telemetry.emit("call.transferred", stage="server", provider=call.via, call_sid=call.provider_id,
+                   ring_s=call.transferring_to.ring_s, **telemetry.content(call.transferring_to.to, "to"))
+
+
+@app.post(twilio.NEXT_PATH, include_in_schema=False)
+async def twilio_what_next(request: Request):
+    """The agent's part of a call is over: hang up, or ring the person it was transferred to."""
+    form = await _from_twilio(request)
+    if isinstance(form, Response):
+        return form
+    call = _transferred.get(form.get("CallSid", ""))
+    if call is None or form.get("CallStatus") == "completed":  # the caller has gone
+        _transferred.pop(form.get("CallSid", ""), None)
+        return Response(twilio.HANGUP_TWIML, media_type="text/xml")
+    return Response(twilio.dial_twiml(call.transferring_to, twilio.server_url(_request_url(request), twilio.DIALED_PATH)),
+                    media_type="text/xml")
+
+
+@app.post(twilio.DIALED_PATH, include_in_schema=False)
+async def twilio_transfer_over(request: Request):
+    """A transfer has ended. If a person took the call, so has the call; if not, back to the agent."""
+    form = await _from_twilio(request)
+    if isinstance(form, Response):
+        return form
+    call_sid, status = form.get("CallSid", ""), form.get("DialCallStatus", "")
+    call = _transferred.get(call_sid)
+    answered = status in ("completed", "answered")
+    telemetry.emit("call.transfer_over", level="info" if answered else "warning", stage="server", provider="twilio",
+                   call_sid=call_sid, status=status, answered=answered)
+    if answered or call is None or form.get("CallStatus") == "completed":
+        _transferred.pop(call_sid, None)
+        return Response(twilio.HANGUP_TWIML, media_type="text/xml")
+    return _connect_twilio(form, _request_url(request), back="1")
 
 
 @app.websocket(twilio.STREAM_PATH)
@@ -869,7 +929,9 @@ async def _voice_session(link: Link, principal: Principal) -> None:
     end_reason = "client_disconnected"
     error_code = None
     trace = SessionTrace(session_id=session_id)
-    call = Call(caller=link.caller, called=link.called, via=link.kind, provider_id=link.call_id)
+    before = _transferred.pop(link.call_id or "", None)  # nobody answered: the caller is back with the agent
+    call = before._back_to_the_agent() if before is not None else Call(
+        caller=link.caller, called=link.called, via=link.kind, provider_id=link.call_id, can_transfer=link.can_transfer)
     _active_sessions.add(session_id)
     _live_sessions[session_id] = (principal.fingerprint, link)
 
@@ -881,6 +943,7 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                        key=principal.label, authenticated=principal.via,
                        profile=agent.profile if agent is not None else os.getenv("FUSION_CONFIG", "development"),
                        **link.describe(),
+                       **({"back_from_transfer": before.id} if before is not None else {}),
                        **({"degraded": ",".join(sorted(degraded))} if degraded else {}))
         receive_task = send_task = clock_task = None
         hearing = None
@@ -994,6 +1057,11 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                     yield chunk
 
             async def send_audio():
+                if before is not None:
+                    greeting, greeting_interruptible = before.transferring_to.if_no_answer, True
+                else:
+                    greeting = greeting_for(agent)
+                    greeting_interruptible = agent is None or agent.greeting_interruptible
                 pipeline = orchestrator.run_pipeline(
                     audio_stream(),
                     agent.instructions if agent is not None else DEFAULT_PROMPT,
@@ -1003,9 +1071,8 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                     call=call,
                     tools=agent.tools if agent is not None else (),
                     # only when there is one, so an orchestrator written before greetings still fits
-                    **({"greeting": greeting} if (greeting := greeting_for(agent)) else {}),
-                    **({"greeting_interruptible": False}
-                       if greeting and agent is not None and not agent.greeting_interruptible else {}),
+                    **({"greeting": greeting} if greeting else {}),
+                    **({"greeting_interruptible": False} if greeting and not greeting_interruptible else {}),
                 )
                 try:
                     reply_bytes_per_s = 2 * orchestrator.config.tts.sample_rate  # 16-bit mono
@@ -1031,6 +1098,9 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                     raise exc
             if call.ended:
                 end_reason = "agent_ended"
+                if call.transferring_to is not None:
+                    end_reason = "transferred"
+                    _pass_on(call)  # before the line closes: the provider asks what's next at once
                 await link.hang_up()
 
         except BadAudioFormat as e:

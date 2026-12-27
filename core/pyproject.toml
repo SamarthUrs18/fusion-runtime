@@ -30,6 +30,7 @@ speech = [
     "kokoro-onnx>=0.6.1,<0.7",
     "huggingface-hub>=0.23.0",
     "httpx>=0.27.0",
+    "websockets>=13.0",  # live speech-to-text services: Deepgram, Sarvam
     "filelock>=3.12",  # one download per model at a time (huggingface-hub needs it too)
 ]
 # This machine's microphone and speakers, echo cancelled: Voice(...).talk() and

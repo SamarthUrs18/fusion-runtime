@@ -184,6 +184,13 @@ def up(
         )
         raise typer.Exit(1)
 
+    hosted = _hosted_speech(profile)
+    for _, service, key_env in hosted:
+        if not os.getenv(key_env):
+            typer.echo(f"Error: {service.display} needs an API key in ${key_env}, which isn't set.\n"
+                       f"Put {key_env}=<your key> in a .env file beside your agent, or export it.", err=True)
+            raise typer.Exit(1)
+
     if agent_file is None:
         missing = missing_models(config)
     else:
@@ -320,6 +327,7 @@ def up(
         _json_event("frun.up", level=log_level.value, agent=short_path(agent_file) if agent_file else None,
                     profile=None if agent_file else config.value, url=f"http://{host}:{port}", public_url=public,
                     llm=launch.model_name if launch is not None else llm.model, **llm_where,
+                    speech_services={stage: service.display for stage, service, _ in hosted} or None,
                     llm_notes=list(launch.notes) if launch is not None and launch.notes else None,
                     turn_detector=turns.runtime or "silence", silence_ms=turns.min_silence_ms,
                     interrupt_after_ms=turns.barge_in_min_speech_ms, auth=auth_state, log_content=log_content)
@@ -340,6 +348,8 @@ def up(
         elif llm.api_base or llm.provider.value == "openai":
             typer.echo(f"LLM: {llm.model} at {llm.api_base or 'https://api.openai.com/v1'}"
                        + (f" (key from ${llm.api_key_env})" if llm.api_key_env else ""))
+        if hosted:
+            typer.echo(f"Speech: {_what_leaves(hosted)}")
         typer.echo(f"Auth: {auth_state}")
         if public:
             typer.echo(f"Loading models. Once it says 'Models ready', get a browser link for {public} with\n"
@@ -490,6 +500,25 @@ def _link_command(port: int, public: str) -> str:
     return f"frun token --url http://127.0.0.1:{port} --public-url {public}"
 
 
+def _hosted_speech(profile) -> list:
+    """The speech stages a service does over the internet: (stage, service, its key's variable)."""
+    from fusion_runtime_core.runtimes.hosted import SERVICES
+
+    found = []
+    for stage in ("stt", "tts"):
+        stage_config = getattr(profile, stage)
+        service = SERVICES.get(stage_config.runtime or "")
+        if service is not None:
+            found.append((stage, service, stage_config.options.get("api_key_env") or service.key_env))
+    return found
+
+
+def _what_leaves(hosted) -> str:
+    """"callers' audio goes to Deepgram, the agent's words go to ElevenLabs"."""
+    what = {"stt": "callers' audio goes", "tts": "the agent's words go"}
+    return ", ".join(f"{what[stage]} to {service.display}" for stage, service, _ in hosted)
+
+
 def _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state, browser_host, port, talk_hint,
                  public=None):
     """What the welcome screen says: the same facts as the plain start-up lines, one row each."""
@@ -507,11 +536,15 @@ def _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state,
     else:
         model = f"{_model_name('llm', llm)} · in this process"
     device = {"cuda": "on the GPU", "cpu": "on the CPU"}.get(getattr(profile.stt, "device", ""), "on the GPU if there is one")
+    hosted = _hosted_speech(profile)
+    services = {stage: service.display for stage, service, _ in hosted}
+    speech = [f"{_model_name(stage, getattr(profile, stage))}" + (f" by {services[stage]}" if stage in services else "")
+              for stage in ("stt", "tts")] + ([] if len(services) == 2 else [device])
     turns = profile.turn_detection
     rows = [
         ("agent", agent),
         ("brain" if llm.runtime == "brain" else "llm", model),
-        ("speech", f"{_model_name('stt', profile.stt)} · {_model_name('tts', profile.tts)} · {device}"),
+        ("speech", " · ".join(speech)),
         ("turns", (f"{turns.runtime} detector · " if turns.runtime else "")
                   + f"answers after {turns.min_silence_ms} ms of silence · "
                   f"{turns.barge_in_min_speech_ms} ms of talking over it interrupts"),
@@ -520,6 +553,8 @@ def _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state,
                  else f"http://{browser_host}:{port} in a browser · or: {talk_hint}"),
     ]
     notes = list(launch.notes) if launch is not None else []
+    if hosted:
+        notes.append(_what_leaves(hosted))
     notes.append("loading models; the link works once the log says 'Models ready'")
     return rows, notes
 

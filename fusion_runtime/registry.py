@@ -22,6 +22,7 @@ from fusion_runtime.contract.llm import LLMRuntime
 from fusion_runtime.contract.stt import STTRuntime
 from fusion_runtime.contract.tts import TTSRuntime
 from fusion_runtime.contract.turn import TurnDetector
+from fusion_runtime_core.runtimes.hosted import SERVICES
 
 ENTRY_POINT_GROUP = "fusion_runtime.runtimes"
 
@@ -38,6 +39,8 @@ BUILTIN_RUNTIMES: Dict[Tuple[str, str], str] = {
     ("tts", "openai_http"): "fusion_runtime.runtimes.openai_http.tts:OpenAIHTTPTTS",
     ("tts", "onnx"): "fusion_runtime.runtimes.onnx.tts:OnnxTTS",
     ("turn", "silence"): "fusion_runtime.turns.silence:SilenceTurnDetector",
+    # Deepgram, ElevenLabs, Sarvam
+    **{(stage, name): target for name, service in SERVICES.items() for stage, target in service.runtimes.items()},
 }
 
 _registered: Dict[Tuple[str, str], str] = {}

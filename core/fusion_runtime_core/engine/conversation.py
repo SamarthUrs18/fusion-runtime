@@ -35,6 +35,7 @@ class Conversation:
     _turns: List[List[Message]] = field(default_factory=list)
     _carried_user_text: str = ""
     greeting: str = ""  # what the agent said when the call connected
+    came_back: bool = False  # from a transfer to a person that nobody answered
 
     @classmethod
     def for_context(cls, system_prompt: str, n_ctx: Optional[int], reply_tokens: Optional[int],
@@ -141,8 +142,18 @@ class Conversation:
         if not self.greeting:
             return self.system_prompt
         before = f"{self.system_prompt}\n\n" if self.system_prompt else ""
+        if self.came_back:
+            return (f"{before}You tried to put the caller through to a person, but nobody answered, so they are back "
+                    f"with you on the same call. You have already told them: \"{self.greeting}\" "
+                    "Don't greet the caller again.")
         return (f"{before}The call has started and you have already said: "
                 f"\"{self.greeting}\" Don't greet the caller again.")
+
+    def carry_on(self, earlier: "Conversation") -> None:
+        """Start with everything said in an earlier part of the same call."""
+        self._turns = [list(turn) for turn in earlier._turns]
+        self._carried_user_text = earlier._carried_user_text
+        self.came_back = True
 
     def forget_carried(self) -> None:
         """Drop words waiting to join the next message (their turn failed; the user asks again)."""

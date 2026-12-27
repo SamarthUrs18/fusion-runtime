@@ -128,10 +128,32 @@ PCM and played as it arrives). A model on vLLM, SGLang or
 llama-server is named with that server in front — `vllm:hf:Qwen/Qwen2.5-7B-Instruct-AWQ` — and
 found at the server's usual address (`url=` for another). `frun up` starts vLLM and SGLang itself.
 
+**Deepgram, ElevenLabs and Sarvam** have APIs of their own, and are named with the service in front:
+
+```python
+stt=STT("deepgram:nova-3", language="en", keyterm=["Acme"]),                    # key: DEEPGRAM_API_KEY
+tts=TTS("elevenlabs:eleven_flash_v2_5", voice="<voice id>", stability=0.4),     # ELEVENLABS_API_KEY
+```
+
+```python
+stt=STT("sarvam:saaras:v4", language="hi"),                                     # Indian languages, both ways
+tts=TTS("sarvam:bulbul:v4-flash", language="hi", speaker="shubh_enhi_ads"),     # SARVAM_API_KEY
+```
+
+Put the key in `.env`. The services' own setting names work (`voice_id`, `speaker`, `pace`,
+`language_code`). Deepgram and Sarvam listen over one live connection per call, so the words arrive
+while the caller talks and each second of speech is sent, and paid for, once; silence isn't sent. If
+the connection drops mid-sentence, fusion reconnects and sends that turn again. With a service, the
+call leaves your server: see [What leaves your server](#what-leaves-your-server). These adapters
+follow the services' documentation and are tested against stand-ins for them, not yet on real calls.
+
 Settings are checked against the runtime that runs the model, so a misspelt one fails at startup
 with the name it probably meant instead of being ignored. For llama.cpp that includes
 `flash_attn`, `kv_cache_type="q8_0"` (half the context memory), `use_mlock`, `main_gpu` and
-`llama_kwargs` for anything else; for an endpoint, `extra_body` for server-specific sampling.
+`llama_kwargs` for anything else; for an endpoint, `extra_body` for server-specific sampling
+(`None` leaves one of fusion's own settings out). A model that refuses `max_tokens` or `temperature`,
+as OpenAI's reasoning models do, is asked again without it. Those think before they speak: ask for
+little of it, `extra_body={"reasoning_effort": "low"}`, or the caller waits.
 
 Secrets never go in the agent file — it names the *variable* holding a key
 (`api_key_env="GROQ_API_KEY"`), so `agent.py` is safe to commit.
@@ -203,6 +225,29 @@ agent = Agent(
 
 On Twilio and Plivo, the call is over when fusion closes it. On Exotel, the call flow moves on to the
 applet after Voicebot, so make that one a hang-up.
+
+### Passing a call to a person
+
+```python
+from fusion_runtime import transfer_to
+
+tools=[transfer_to("+15550100200", when="the caller asks for a person, or is upset")]
+```
+
+The agent says it's connecting them, and Twilio rings that number. You set the number; the model only
+decides when, and never sees it. If nobody picks up within 25 s (`ring_s=`), the caller is back with
+the agent, which remembers the call and offers to take a message (`if_no_answer=` changes the words).
+For several people, name them: `transfer_to("+1...", to="billing", when="...")`. From a tool of your
+own, or an agent you already have, it's `call.transfer("+15550100200")`.
+
+- **Twilio calls only, for now.** On other lines the agent says it can't, and offers to take a
+  message. `call.can_transfer` tells your code.
+- **Voicemail counts as an answer**, so ring a desk or a call group rather than a mobile that has it.
+- **The person hears the caller only**, with no summary of the call first.
+- **You pay Twilio for the second leg**, from fusion's side of the call until the two hang up.
+- **Several fusion servers behind one number** must get all of a call's requests on the same server.
+
+It's tested against a simulated Twilio, not yet on a real call.
 
 ### Answering from your own documents
 
@@ -440,6 +485,11 @@ Concurrency caps, message and audio limits, idle timeouts, origin allowlists and
 have working defaults — see the docs.
 
 ## What leaves your server
+
+With models on your own machine, nothing of a call does. A model you name by URL or by service gets its
+part of every call: speech-to-text the caller's voice, the LLM the conversation, text-to-speech the
+agent's words. `frun up` says so for Deepgram, ElevenLabs and Sarvam as it starts. Check what each keeps:
+`STT("deepgram:nova-3", mip_opt_out=True)` keeps your audio out of Deepgram's model training.
 
 onnxruntime, which runs Kokoro and voice detection, has Microsoft usage telemetry built in; fusion
 turns it off. To turn it back on, set `ORT_DISABLE_TELEMETRY=0` before starting fusion. If your own
