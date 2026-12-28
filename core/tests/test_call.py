@@ -115,6 +115,78 @@ async def test_talking_over_the_goodbye_keeps_the_call_going():
     assert events.count("interrupted") == 1 and events.count("ended") == 1 and call.ended
 
 
+async def speaks_as_it_ends(goodbye="Goodbye!", hears="that is all thank you", said=SPEECH):
+    """A caller who starts to speak in the last moment of the first goodbye: (times the brain was asked,
+    events, how long after that goodbye the call lasted). `hears` is what's transcribed of it."""
+    asked, over, speaking = [], None, False
+
+    async def brain(messages, turn):
+        asked.append(messages[-1].content)
+        yield goodbye
+        turn.call.end()
+
+    async def hear_it(pcm16):
+        return hears if speaking else "what time do you open"
+
+    async def caller():
+        nonlocal speaking
+        async for frame in mic(SPEECH, then_wait=False):
+            yield frame
+        while over is None or time.monotonic() < over - 0.1:
+            yield bytes(640)
+            await asyncio.sleep(0.02)
+        speaking = True
+        async for frame in mic(said):
+            yield frame
+
+    voice = Voice(brain, stt=FunctionSTT(hear_it), tts=speaks(1.5), settings=SETTINGS)
+    call, until, events = Call(), 0.0, []
+    async with asyncio.timeout(25):
+        async for pcm in voice.run(caller(), call=call, playing=lambda: time.monotonic() < until,  # noqa: B023
+                                   on_event=lambda event: events.append(event["type"])):
+            until = max(until, time.monotonic()) + len(pcm) / 2 / voice.output_rate
+            if len(asked) == 1:
+                over = until
+    lasted = time.monotonic() - over
+    await voice.close()
+    assert events.count("ended") == 1 and call.ended
+    return asked, events, lasted
+
+
+async def test_a_caller_who_starts_to_speak_as_the_goodbye_ends_is_heard_out():
+    asked, events, _ = await speaks_as_it_ends(hears="wait, one more thing")
+    assert asked == ["what time do you open", "wait, one more thing"]
+    assert "interrupted" not in events  # the goodbye had been heard: there was nothing to cut off
+
+
+@pytest.mark.parametrize("sound", ["no words", "a click", "its own voice"])
+async def test_a_sound_as_the_goodbye_ends_does_not_keep_the_call_open(sound):
+    goodbye = "Thank you for calling, goodbye and have a lovely day."
+    hears = {"no words": "", "a click": "you", "its own voice": goodbye}[sound]
+    said = SPEECH[len(SPEECH) // 4:len(SPEECH) // 4 + 6400] if sound == "a click" else SPEECH
+    asked, _, lasted = await speaks_as_it_ends(goodbye, hears, said)
+    assert len(asked) == 1 and lasted < 3.0
+
+
+async def test_noise_that_never_stops_does_not_keep_the_call_open(monkeypatch):
+    monkeypatch.setattr(orchestrator, "STILL_SPEAKING_LIMIT_S", 1.0)
+    asked, _, lasted = await speaks_as_it_ends(hears="", said=SPEECH * 8)
+    assert len(asked) == 1 and lasted < 2.5
+
+
+async def test_an_app_can_end_a_call_while_the_person_is_speaking():
+    call = Call()
+    voice = make_voice(lambda messages: "never asked")
+    await voice.load()
+    run = asyncio.create_task(converse(voice, mic(SPEECH * 4), call=call))
+    await asyncio.sleep(1.0)
+    started = time.monotonic()
+    call.end()  # nothing is being said, so there are no last words to answer
+    _, _, events = await asyncio.wait_for(run, 2.0)
+    assert time.monotonic() - started < 0.5 and "ended" in events and call.ended
+    await voice.close()
+
+
 async def test_cutting_in_while_the_goodbye_is_still_being_made_keeps_the_call_going():
     asked = []
 

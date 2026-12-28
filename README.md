@@ -219,7 +219,8 @@ agent = Agent(
   own [variables](#names-dates-and-other-variables), if it has any.
 - **`call.end()`** ends the call from a tool of your own, once its result has been said.
 - **The goodbye is heard first.** The call closes after the agent's last words have played. If the
-  caller talks over them, they have more to say, and the call goes on.
+  caller talks over them, or starts to speak as they end, they have more to say, and the call goes on.
+  A cough or a noise doesn't keep it open.
 - **Try it with your model.** Whether it hangs up at the right moment is the model's decision, and
   very small ones may never do it (Qwen 0.5B never did in our test). Otherwise the call ends when the
   caller hangs up, or after 60 s without speech (`FUSION_MAX_SILENCE_S`).
@@ -234,7 +235,8 @@ applet after Voicebot, so make that one a hang-up.
 ```python
 agent = Agent(
     greeting="Hi {{name}}, this is ShopKart. How can I help?",
-    prompt="You are the order line for ShopKart. You're talking to {{name}}. It is {{time}} on {{date}}.",
+    prompt="""You are the order line for ShopKart. It is {{time}} on {{date}}.
+The caller's name is {{name}} ("there" means you don't know it).""",
     variables={"name": "there"},        # what a call without its own says: "Hi there"
     timezone="Asia/Kolkata",            # whose date and time; a rented server's own is usually UTC
 )

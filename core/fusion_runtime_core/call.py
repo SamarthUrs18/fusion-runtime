@@ -13,7 +13,7 @@ A brain gets it as `turn.call` (see fusion_runtime_core.brain), and anything tha
 brain, such as a LangGraph tool, can ask for `current_call()`.
 
 `call.end()` ends the conversation once the agent has finished what it's saying and it has been
-heard. If the person talks over that, they have more to say: the call goes on. For an agent made
+heard. If the person talks over that, or starts to speak as it ends, they have more to say: the call goes on. For an agent made
 of a prompt and a model, `tools=[hang_up]` lets the model do it.
 
 `call.transfer("+15550100200")` ends it the same way and then puts the caller through to a person,

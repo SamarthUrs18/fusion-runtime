@@ -63,6 +63,8 @@ INTERRUPTED_TOOL_GRACE_S = 2.0
 # reaches a client a little late), and how long a client that says it's still playing them is waited for
 PLAYED_MARGIN_S = 0.3
 STILL_PLAYING_LIMIT_S = 10.0
+# And how long a sound that began as they ended is waited out, to see whether it's words
+STILL_SPEAKING_LIMIT_S = 10.0
 
 
 class VoiceEngine:
@@ -1607,14 +1609,16 @@ class VoiceEngine:
             first_token = True
 
         def call_goes_on() -> None:
-            """They talked over the agent's last words: they have more to say, so it doesn't hang up."""
+            """They spoke over the agent's last words, or as they ended: they have more to say, so it
+            doesn't hang up."""
             call._go_on()
             if trace is not None:
                 trace.event("call.goes_on", stage="turn",
-                            hint="the caller talked over the agent's last words, so the call wasn't ended")
+                            hint="the caller spoke over the agent's last words or as they ended, so the call wasn't ended")
 
         async def last_words_heard() -> bool:
-            """Wait until what the agent was saying has been played. False if they talked over it."""
+            """Wait until what the agent was saying has been played. False if they have more to say:
+            they talked over it, or began to speak as it ended."""
             while barge_in is not None and not accumulate_task.done():  # done: they've already left
                 if barge_in.fired_at is not None and barge_in.fired_at >= call._asked_at:
                     return False
@@ -1622,9 +1626,27 @@ class VoiceEngine:
                 late_s = time.monotonic() - over - PLAYED_MARGIN_S
                 # A client that says it's still playing is believed, for a while: it may have gone silent
                 if late_s >= 0 and (not barge_in.playing or late_s >= STILL_PLAYING_LIMIT_S):
-                    return True
+                    # Only after last words: an app that ends a call while nothing is being said means now
+                    return over <= call._asked_at or not await began_to_speak()
                 await asyncio.sleep(0.02)
             return True
+
+        async def began_to_speak() -> bool:
+            """Someone is speaking just as the agent's last words end, too late to have talked over them
+            ("wait, one more"): hear them out, and say whether it was words. A cough, a noise or the
+            agent's own voice coming back isn't, so those don't keep the call open."""
+            give_up_at = time.monotonic() + STILL_SPEAKING_LIMIT_S
+            while (turn_state is not None and turn_state.vad_active and turn_state.heard_speech
+                   and not accumulate_task.done()):
+                settled = turn_ready.is_set()  # their turn is over, or its words couldn't be transcribed
+                if settled or time.monotonic() >= give_up_at:
+                    if words_failed is not None:
+                        return True
+                    words = pending_transcript.strip()
+                    return (bool(words) and turn_state.speech_ms >= min_speech_ms
+                            and not self._looks_like_self_echo(words, last_bot_text, self.config.turn_detection))
+                await asyncio.sleep(0.02)
+            return False  # no sound, or it was dropped as wordless
 
         def turn_cleared() -> None:
             """Ready for the next turn after one that ended without a reply."""
