@@ -63,6 +63,7 @@ from typing import Any, Dict, Mapping, Optional, Sequence, Union
 from fusion_runtime_core.contract import InvalidRequest
 from fusion_runtime_core.contract.turn import check_wait_rules
 from fusion_runtime_core.runtimes.hosted import SERVICES, own_names
+from fusion_runtime_core.variables import CLOCK, VariableError, Variables
 
 DEFAULT_PROMPT = "You are a helpful voice assistant. Answer briefly."
 
@@ -76,12 +77,24 @@ GREETING_ENV = "FUSION_GREETING"  # overrides the agent's greeting, so a deploym
 
 
 def greeting_for(agent: Optional["Agent"], environ: Optional[Mapping[str, str]] = None) -> Optional[str]:
-    """What the agent says when a caller connects: $FUSION_GREETING, else the agent's, else nothing."""
+    """What the agent says when a caller connects: $FUSION_GREETING, else the agent's, else nothing.
+
+    As written: `words_of(agent).fill(...)` puts a call's variables in it.
+    """
     env = os.environ if environ is None else environ
     from_env = (env.get(GREETING_ENV) or "").strip()
     if from_env:
+        try:
+            words_of(agent).check(from_env[:MAX_GREETING_CHARS], GREETING_ENV)
+        except VariableError as e:
+            raise AgentError(str(e)) from None
         return from_env[:MAX_GREETING_CHARS]
     return agent.greeting if agent is not None else None
+
+
+def words_of(agent: Optional["Agent"]) -> Variables:
+    """Fills {{variables}} in this agent's texts."""
+    return agent.words if agent is not None else Variables()
 
 
 class AgentError(ValueError):
@@ -267,6 +280,11 @@ class Agent:
     # instructions, tools and memory.
     brain: Any = None
     source: Optional[Path] = None  # the file it was loaded from, when it came from one
+    # {{name}} in the prompt or greeting: what it says for a call that has no name of its own, such as
+    # {"name": "there"}. A call's own come with it (POST /v1/sessions {"variables": {...}}) and are in
+    # call.info. {{date}} and {{time}} are when the call started, in `timezone` ("Asia/Kolkata").
+    variables: Optional[Mapping[str, Any]] = None
+    timezone: Optional[str] = None
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -278,6 +296,12 @@ class Agent:
                 raise AgentError(f"greeting is {len(self.greeting)} characters; keep it under {MAX_GREETING_CHARS}, "
                                  "a sentence or two: callers wait through all of it before they can talk")
             self.greeting = self.greeting.strip()
+        try:
+            self.words = Variables(self.variables, self.timezone)
+            self.words.check(self.prompt, "prompt")
+            self.words.check(self.greeting or "", "greeting")
+        except VariableError as e:
+            raise AgentError(str(e)) from None
         for stage in ("stt", "llm", "tts"):
             setattr(self, stage, Stage.of(getattr(self, stage), stage))
         if self.brain is not None:
@@ -315,6 +339,15 @@ class Agent:
         if self.brain is not None and self.prompt == DEFAULT_PROMPT:
             return ""
         return self.prompt
+
+    def clock_note(self) -> Optional[str]:
+        """What to say at start-up when the agent tells the time but not whose: a rented server is
+        usually on UTC, so callers in India would be told a time 5½ hours early."""
+        used = Variables.used_in(f"{self.prompt} {self.greeting or ''}")
+        if self.timezone is not None or not any(name in CLOCK for name in used):
+            return None
+        return (f"{{{{date}}}} and {{{{time}}}} are this machine's: {self.words.fill('{{time}}, {{date}}')} now. "
+                "Set Agent(timezone=\"Asia/Kolkata\"), or your callers' own")
 
     def brain_name(self) -> Optional[str]:
         if self.brain is None:
@@ -438,6 +471,7 @@ class Agent:
             "language": self.language,
             "tools": [t.name for t in self.tools] or None,
             "greeting_chars": len(self.greeting) if self.greeting else None,
+            "variables": sorted(self.words.defaults) or None,
             "profile": self.profile,
         }.items() if v is not None}
 

@@ -772,3 +772,49 @@ def test_up_turns_off_websocket_compression(monkeypatch):
     monkeypatch.delenv("FUSION_AGENT", raising=False)
     assert runner.invoke(app, ["up"]).exit_code == 0
     assert calls[-1][1]["ws_per_message_deflate"] is False
+
+
+def test_a_token_can_carry_who_the_link_is_for(monkeypatch):
+    import httpx
+
+    sent = []
+
+    def fake_post(url, headers, timeout, json=None):
+        sent.append(json)
+        return httpx.Response(200, json={"token": "tok", "expires_in": 60}, request=httpx.Request("POST", url))
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    result = runner.invoke(app, ["token", "--key", "frun_x", "--var", "name=Asha", "--var", "note=a=b"])
+    assert result.exit_code == 0, result.output
+    assert sent == [{"variables": {"name": "Asha", "note": "a=b"}}] and "Asha" not in result.output
+    for wrong in ("Asha", "first name=Asha", "date=today"):
+        assert runner.invoke(app, ["token", "--key", "frun_x", "--var", wrong]).exit_code == 1
+    assert len(sent) == 1
+
+
+def test_talk_leaves_its_variables_with_the_server_and_connects_with_the_token(monkeypatch):
+    import httpx
+    from fusion_runtime.cli import _talk_client, talk
+
+    asked, connected = [], []
+
+    def fake_post(url, headers, timeout, json=None):
+        asked.append((url, json, headers))
+        return httpx.Response(200, json={"token": "tok"}, request=httpx.Request("POST", url))
+
+    class Client:
+        def __init__(self, uri, key, **options):
+            connected.append((uri, key))
+
+        async def run(self): ...
+
+    monkeypatch.setattr(httpx, "post", fake_post)
+    monkeypatch.setattr(talk, "_audio_available", lambda: True)
+    monkeypatch.setattr(_talk_client, "VoiceChatClient", Client)
+    result = runner.invoke(app, ["talk", "--url", "https://voice.example.com", "--key", "frun_x", "--var", "name=Asha"])
+    assert result.exit_code == 0, result.output
+    assert asked == [("https://voice.example.com/v1/sessions", {"variables": {"name": "Asha"}},
+                      {"Authorization": "Bearer frun_x"})]
+    assert connected == [("wss://voice.example.com/v1/voice/ws?token=tok", None)]
+    runner.invoke(app, ["talk", "--url", "https://voice.example.com", "--key", "frun_x"])
+    assert connected[-1] == ("wss://voice.example.com/v1/voice/ws", "frun_x") and len(asked) == 1

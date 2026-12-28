@@ -9,15 +9,16 @@ import platform
 import time
 import uuid
 from collections import OrderedDict
+from dataclasses import replace
 from pathlib import Path
-from typing import Optional
+from typing import Dict, Optional, Union
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, Response
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 
 from fusion_runtime import __version__, web
-from fusion_runtime.agent import DEFAULT_PROMPT, Agent, greeting_for, load_agent
+from fusion_runtime.agent import DEFAULT_PROMPT, Agent, greeting_for, load_agent, words_of
 from fusion_runtime.config import PUBLIC_URL_ENV, load_profile
 from fusion_runtime.engine import BargeInState, PipelineOrchestrator
 from fusion_runtime.engine.audio_format import BadAudioFormat
@@ -54,6 +55,7 @@ from fusion_runtime.telemetry import (
 )
 from fusion_runtime.transport import BrowserLink, Link
 from fusion_runtime_core.call import Call
+from fusion_runtime_core.variables import check_names
 
 
 def _described_with_overrides(agent, config) -> dict:
@@ -129,6 +131,8 @@ async def startup():
         agent = load_agent(agent_path)
         config = agent.config()  # plus FUSION_LLM_URL / _MODEL / _TURN_* overrides
         telemetry.emit("agent.loaded", stage="server", **_described_with_overrides(agent, config))
+        if agent.clock_note():
+            telemetry.emit("agent.timezone_not_set", level="warning", stage="server", hint=agent.clock_note())
     else:
         agent = None
         config = load_profile(config_name)
@@ -149,7 +153,9 @@ async def startup():
     await orchestrator.initialize()
     if agent is not None and agent.tools:
         orchestrator.check_tools(agent.tools)  # an LLM that can't call them fails now, not mid-call
-    await _prerender_greeting(orchestrator, greeting_for(agent))
+    # Filled in with the defaults: the sentences without variables are ready for every call, and so is
+    # the whole greeting for a caller we know nothing about
+    await _prerender_greeting(orchestrator, words_of(agent).fill(greeting_for(agent) or ""))
     # Watched from here on: loading models holds the loop for a second or two, before any call can
     # connect, and reporting that on every start (pod test, 13 Oct) read like a fault
     _loop_monitor = LoopMonitor()
@@ -397,11 +403,26 @@ async def _misconfigured(request: Request, exc: ConfigurationError) -> JSONRespo
         "code": "configuration_error", "message": str(exc), "retryable": False}})
 
 
+MAX_VARIABLES, MAX_VARIABLE_CHARS = 50, 1000  # they're kept in memory until the token is used
+
+
 class SessionRequest(BaseModel):
     """Optional. Without it, a token lives as long as the server's setting (60 s by default)."""
 
     expires_in: Optional[int] = Field(None, ge=1, le=MAX_REQUESTED_TTL_S,
                                       description="seconds the link may wait to be opened; still single use")
+    variables: Dict[str, Union[str, int, float]] = Field(
+        default_factory=dict, max_length=MAX_VARIABLES,
+        description="this caller's own {{variables}}, in the agent's greeting and prompt; tools see them in call.info")
+
+    @field_validator("variables")
+    @classmethod
+    def _usable(cls, variables):
+        check_names(variables)
+        for name, value in variables.items():
+            if len(str(value)) > MAX_VARIABLE_CHARS:
+                raise ValueError(f"{name} is longer than {MAX_VARIABLE_CHARS} characters")
+        return variables
 
 
 class SessionResponse(BaseModel):
@@ -440,8 +461,10 @@ async def create_session(request: Request, body: Optional[SessionRequest] = None
                  "Serve this behind TLS and use https:// (and wss:// for the WebSocket). A token in a URL "
                  "over plain http can be read by every hop in between."),
         )
-    minted = auth.tokens.mint(principal, ttl_s=body.expires_in if body is not None else None)
-    telemetry.emit("token.minted", stage="server", key=principal.label, expires_in_s=minted.expires_in)
+    body = body if body is not None else SessionRequest()
+    minted = auth.tokens.mint(principal, ttl_s=body.expires_in, info=body.variables)
+    telemetry.emit("token.minted", stage="server", key=principal.label, expires_in_s=minted.expires_in,
+                   **({"variables": sorted(body.variables)} if body.variables else {}))  # names, never values
     base = str(request.base_url).rstrip("/").replace("https://", "wss://").replace("http://", "ws://")
     return SessionResponse(token=minted.token, expires_in=minted.expires_in,
                            ws_url=f"{base}/v1/voice/ws?token={minted.token}")
@@ -561,7 +584,8 @@ async def voice_chat(request: VoiceChatRequest, principal: Principal = Depends(r
         try:
             pipeline = orchestrator.run_pipeline(
                 audio_chunks(),
-                request.system_prompt or (agent.instructions if agent is not None else DEFAULT_PROMPT),
+                request.system_prompt
+                or (agent.words.fill(agent.instructions) if agent is not None else DEFAULT_PROMPT),
                 on_event=collect,
                 trace=trace,
                 tools=agent.tools if agent is not None else (),
@@ -704,14 +728,30 @@ async def _from_twilio(request: Request):
     return form
 
 
-def _connect_twilio(form: dict, url: str, **parameters: str) -> Response:
+def _about_this_call(request: Request, provider: str, call_sid: Optional[str]) -> dict:
+    """The caller's own variables, for a call your code placed: it asked for a token with them (POST
+    /v1/sessions) and put `?token=...` on the address the provider calls. A used or expired one costs
+    the call its variables, not the call: someone has picked up, and the defaults are there for that."""
+    token = request.query_params.get("token")
+    if not token:
+        return {}
+    known = auth.tokens.redeem(token)
+    if known is None:
+        telemetry.emit("call.variables_lost", level="warning", stage="server", provider=provider, call_sid=call_sid,
+                       hint="the token on the call's address was used already, or expired before the call was "
+                            "answered: ask for it with a longer expires_in. The agent uses its defaults")
+        return {}
+    return dict(known.info)
+
+
+def _connect_twilio(form: dict, url: str, info: Optional[dict] = None, **parameters: str) -> Response:
     """TwiML that connects this call to an agent, or says all lines are busy."""
     if slots.in_use >= limits.max_sessions:  # say so on the line, rather than connect and drop the call
         telemetry.emit("session.rejected", level="warning", stage="server", reason="server_full",
                        transport="twilio", call_sid=form.get("CallSid"))
         return Response(twilio.refuse_twiml("Sorry, all our lines are busy. Please call again in a moment."),
                         media_type="text/xml")
-    token = auth.tokens.mint(twilio.PRINCIPAL).token
+    token = auth.tokens.mint(twilio.PRINCIPAL, info=info).token
     return Response(twilio.connect_twiml(twilio.stream_url(url), {
         "token": token, "call_sid": form.get("CallSid", ""), **parameters,
         # back to us on the stream, for the agent's tools; signed by Twilio above
@@ -727,7 +767,7 @@ async def twilio_incoming_call(request: Request):
         return form
     telemetry.emit("phone.incoming", stage="server", provider="twilio", call_sid=form.get("CallSid"),
                    **telemetry.content(form.get("From"), "caller"))
-    return _connect_twilio(form, _request_url(request))
+    return _connect_twilio(form, _request_url(request), _about_this_call(request, "twilio", form.get("CallSid")))
 
 
 # Calls being passed to a person, by the provider's call id: the Call the agent transferred. In this
@@ -883,7 +923,8 @@ async def plivo_answer(request: Request):
                         media_type="application/xml")
     telemetry.emit("phone.incoming", stage="server", provider="plivo", call_sid=form.get("CallUUID"),
                    **telemetry.content(form.get("From"), "caller"))
-    _plivo_answered.add(form.get("CallUUID", ""), form.get("From", ""), form.get("To", ""))
+    _plivo_answered.add(form.get("CallUUID", ""), form.get("From", ""), form.get("To", ""),
+                        _about_this_call(request, "plivo", form.get("CallUUID")))
     return Response(plivo.stream_xml(plivo.stream_url(_request_url(request))), media_type="application/xml")
 
 
@@ -912,10 +953,10 @@ async def plivo_stream(websocket: WebSocket):
         with contextlib.suppress(Exception):
             await _refuse_phone_stream(websocket, plivo.STREAM_PATH, str(e))
         return
-    caller, called = _plivo_answered.take(start.call_id)
+    caller, called, info = _plivo_answered.take(start.call_id)
     await _phone_call(plivo.PlivoLink(websocket, start, pipeline_rate=orchestrator.config.sample_rate,
                                       reply_rate=orchestrator.config.tts.sample_rate,
-                                      caller=caller, called=called), plivo.PRINCIPAL)
+                                      caller=caller, called=called), replace(plivo.PRINCIPAL, info=info))
 
 
 async def _voice_session(link: Link, principal: Principal) -> None:
@@ -931,7 +972,8 @@ async def _voice_session(link: Link, principal: Principal) -> None:
     trace = SessionTrace(session_id=session_id)
     before = _transferred.pop(link.call_id or "", None)  # nobody answered: the caller is back with the agent
     call = before._back_to_the_agent() if before is not None else Call(
-        caller=link.caller, called=link.called, via=link.kind, provider_id=link.call_id, can_transfer=link.can_transfer)
+        caller=link.caller, called=link.called, via=link.kind, provider_id=link.call_id, can_transfer=link.can_transfer,
+        info=principal.info)
     _active_sessions.add(session_id)
     _live_sessions[session_id] = (principal.fingerprint, link)
 
@@ -954,7 +996,7 @@ async def _voice_session(link: Link, principal: Principal) -> None:
             # costs nothing and keeps every token single use. A page that sits
             # idle past the expiry still has to ask its backend, as it does on
             # first load.
-            next_token = auth.tokens.mint(principal).token if auth.enabled else None
+            next_token = auth.tokens.mint(principal, info=principal.info).token if auth.enabled else None
             await link.open(session_id, trace, {
                 "sample_rate": orchestrator.config.sample_rate,  # what we want from the client
                 "output_sample_rate": orchestrator.config.tts.sample_rate,  # what replies arrive in
@@ -1060,11 +1102,11 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                 if before is not None:
                     greeting, greeting_interruptible = before.transferring_to.if_no_answer, True
                 else:
-                    greeting = greeting_for(agent)
+                    greeting = words_of(agent).fill(greeting_for(agent) or "", call.info)
                     greeting_interruptible = agent is None or agent.greeting_interruptible
                 pipeline = orchestrator.run_pipeline(
                     audio_stream(),
-                    agent.instructions if agent is not None else DEFAULT_PROMPT,
+                    agent.words.fill(agent.instructions, call.info) if agent is not None else DEFAULT_PROMPT,
                     on_event=link.event,
                     barge_in=barge_in,
                     trace=trace,

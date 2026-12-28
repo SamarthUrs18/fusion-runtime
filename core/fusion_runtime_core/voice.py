@@ -27,7 +27,7 @@ import inspect
 import sys
 import time
 from pathlib import Path
-from typing import Any, AsyncIterator, Callable, Dict, List, Optional, Sequence, Union
+from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 from fusion_runtime_core.brain import BrainLLM
 from fusion_runtime_core.call import Call
@@ -40,6 +40,7 @@ from fusion_runtime_core.engine.barge_in import BargeInState
 from fusion_runtime_core.engine.orchestrator import VoiceEngine
 from fusion_runtime_core.runtimes.hosted import open_service, split_service
 from fusion_runtime_core.telemetry import describe_error, telemetry
+from fusion_runtime_core.variables import Variables
 
 # What on() can listen for. The engine's own events are described in VoiceEngine.run_pipeline.
 EVENTS = ("transcript", "response", "interrupted", "turn_resumed", "echo_discarded", "error", "turn.trace",
@@ -97,9 +98,12 @@ class Voice:
                runtime of your own, such as FunctionSTT(fn) and FunctionTTS(fn, sample_rate=...)
     voice      a named tts model's voice, e.g. "af_heart"
     language   the language people speak, for a named stt model, e.g. "en"; None detects it
-    greeting   said first in every conversation
+    greeting   said first in every conversation. {{name}} in it, or in instructions, is a variable
     greeting_interruptible  False: talking over the greeting doesn't stop it
     instructions  a system prompt, when the brain wants one; it arrives as the first message
+    variables  what {{name}} says when a conversation has none of its own: {"name": "there"}. Its own
+               come from Call(info={"name": "Asha"}). {{date}} and {{time}} are always there
+    timezone   whose {{date}} and {{time}}, such as "Asia/Kolkata"; None is this machine's
     settings   EngineSettings: when a turn ends, interruptions, sample rates
     wait_rules, turn_detector, transcribe_pace  as in VoiceEngine
     models     a Models, or the folder named models are in; the default folder otherwise
@@ -114,7 +118,8 @@ class Voice:
                  greeting: Optional[str] = None, greeting_interruptible: bool = True, instructions: str = "",
                  settings: Optional[EngineSettings] = None, wait_rules: Optional[Sequence[WaitRule]] = None,
                  turn_detector: Optional[TurnDetector] = None, transcribe_pace: Optional[TranscribePace] = None,
-                 models: Any = None, download: bool = True) -> None:
+                 models: Any = None, download: bool = True,
+                 variables: Optional[Mapping[str, Any]] = None, timezone: Optional[str] = None) -> None:
         self._brain = brain if isinstance(brain, LLMRuntime) else BrainLLM(brain)
         self._models = None
         if isinstance(stt, str) or isinstance(tts, str):
@@ -126,6 +131,9 @@ class Voice:
         self.settings = settings if settings is not None else EngineSettings()
         self.greeting, self.instructions = (greeting or "").strip() or None, instructions
         self.greeting_interruptible = greeting_interruptible
+        self._variables = Variables(variables, timezone)
+        self._variables.check(self.greeting or "", "greeting")
+        self._variables.check(self.instructions, "instructions")
         self._wait_rules, self._turn_detector = check_wait_rules(wait_rules), turn_detector
         self._transcribe_pace = transcribe_pace
         self._download = download
@@ -218,7 +226,8 @@ class Voice:
                 raise
             if self.greeting:
                 try:
-                    await engine.prerender(self.greeting)
+                    # with variables, its other sentences are still ready, and so is one said to nobody by name
+                    await engine.prerender(self._variables.fill(self.greeting))
                 except Exception as e:  # it's only faster: it can still be made when it's said
                     telemetry.emit("greeting.prerender_failed", level="warning", stage="tts",
                                    error=describe_error(e, "tts"))
@@ -260,8 +269,8 @@ class Voice:
                   made faster than it's said, so this is what lets someone talk over the end of one.
                   Without it, audio is taken to play in real time as you receive it
         on_event  called with this conversation's events only; on() hears every conversation's
-        call      a Call of your own, to tell the brain who this is (Call(info={"user_id": 42})), or to
-                  end the conversation from your code (call.end())
+        call      a Call of your own, to tell the brain who this is (Call(info={"user_id": 42})), to fill
+                  in {{variables}} (info={"name": "Asha"}), or to end the conversation (call.end())
 
         On "interrupted", drop the audio you haven't played yet.
         """
@@ -283,10 +292,13 @@ class Voice:
                 estimate.flush()
             self._emit(event, on_event)
 
+        info = call.info if call is not None else None
         greeting = {}
         if self.greeting:
-            greeting = {"greeting": self.greeting, "greeting_interruptible": self.greeting_interruptible}
-        pipeline = self.engine.run_pipeline(mic, system_prompt=self.instructions, barge_in=barge_in,
+            greeting = {"greeting": self._variables.fill(self.greeting, info),
+                        "greeting_interruptible": self.greeting_interruptible}
+        pipeline = self.engine.run_pipeline(mic, system_prompt=self._variables.fill(self.instructions, info),
+                                            barge_in=barge_in,
                                             on_event=hear, call=call, **greeting)
         reporter = asyncio.create_task(self._report_playing(barge_in, is_playing))
         try:

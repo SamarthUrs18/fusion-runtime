@@ -116,22 +116,22 @@ async def read_start(websocket, timeout_s: float = START_TIMEOUT_S) -> Start:
 
 
 class Answered:
-    """Who called whom, kept from Plivo's answer request until the call's stream connects: the stream
+    """Who called whom (and what your code said about the call), kept from Plivo's answer request until the call's stream connects: the stream
     only carries the call's id. An id nobody connects is dropped once there are `most` newer ones."""
 
     def __init__(self, most: int = 1000):
         self._most = most
-        self._numbers: "OrderedDict[str, Tuple[str, str]]" = OrderedDict()
+        self._numbers: "OrderedDict[str, Tuple[str, str, Dict[str, Any]]]" = OrderedDict()
 
-    def add(self, call_id: str, caller: str, called: str) -> None:
+    def add(self, call_id: str, caller: str, called: str, info: Optional[Dict[str, Any]] = None) -> None:
         if not call_id or call_id in self._numbers:
             return  # the first is Plivo's: nobody else knows the id before the call is answered
-        self._numbers[call_id] = (caller[:64], called[:64])
+        self._numbers[call_id] = (caller[:64], called[:64], info or {})
         while len(self._numbers) > self._most:
             self._numbers.popitem(last=False)
 
-    def take(self, call_id: str) -> Tuple[Optional[str], Optional[str]]:
-        return self._numbers.pop(call_id, (None, None))
+    def take(self, call_id: str) -> Tuple[Optional[str], Optional[str], Dict[str, Any]]:
+        return self._numbers.pop(call_id, (None, None, {}))
 
 
 class PlivoLink(PhoneLink):

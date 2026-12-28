@@ -1,6 +1,7 @@
 """Small helpers shared by several `frun` commands. Must stay import-light."""
 from enum import Enum
 from pathlib import Path
+from typing import Dict, List, Optional
 
 
 class Profile(str, Enum):
@@ -36,6 +37,29 @@ def voice_socket_url(url: str) -> str:
     if not path.strip("/"):
         return f"{scheme}://{host}{VOICE_PATH}"
     return url
+
+
+VAR_HELP = "This caller's own {{variable}} in the agent's greeting and prompt: --var name=Asha. Repeat it for more."
+
+
+def read_variables(given: Optional[List[str]]) -> Dict[str, str]:
+    """--var name=Asha --var city=Pune, as {"name": "Asha", "city": "Pune"}."""
+    import typer
+
+    from fusion_runtime_core.variables import VariableError, check_names
+
+    variables = {}
+    try:
+        for entry in given or []:
+            name, equals, value = entry.partition("=")
+            if not equals:
+                raise VariableError(f"--var takes name=value, such as --var name=Asha, not {entry!r}")
+            variables[name.strip()] = value.strip()
+        check_names(variables)
+    except VariableError as e:
+        typer.echo(f"Error: {e}", err=True)
+        raise typer.Exit(1) from None
+    return variables
 
 
 def short_path(path: Path) -> str:

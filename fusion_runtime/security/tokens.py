@@ -20,7 +20,7 @@ signed token. Clients see no difference either way — they receive a string.
 import secrets
 import time
 from dataclasses import dataclass
-from typing import Dict, Optional
+from typing import Any, Dict, Mapping, Optional
 
 from fusion_runtime.security.keys import Principal
 
@@ -41,6 +41,7 @@ class Minted:
 class _Entry:
     principal: Principal
     expires_at: float
+    info: Mapping[str, Any]
 
 
 class TokenStore:
@@ -49,13 +50,15 @@ class TokenStore:
         self._clock = clock
         self._tokens: Dict[str, _Entry] = {}
 
-    def mint(self, principal: Principal, ttl_s: Optional[int] = None) -> Minted:
+    def mint(self, principal: Principal, ttl_s: Optional[int] = None,
+             info: Optional[Mapping[str, Any]] = None) -> Minted:
         """A new token. `ttl_s` asks for a lifetime other than the server's own, up to
-        MAX_REQUESTED_TTL_S (or the server's, if that is longer)."""
+        MAX_REQUESTED_TTL_S (or the server's, if that is longer). `info` is about the caller it's
+        for, and stays here: the token itself says nothing."""
         self._purge()
         life = self.ttl_s if ttl_s is None else max(1, min(int(ttl_s), max(self.ttl_s, MAX_REQUESTED_TTL_S)))
         token = secrets.token_urlsafe(TOKEN_BYTES)
-        self._tokens[token] = _Entry(principal=principal, expires_at=self._clock() + life)
+        self._tokens[token] = _Entry(principal=principal, expires_at=self._clock() + life, info=dict(info or {}))
         return Minted(token=token, expires_in=life)
 
     def redeem(self, token: Optional[str]) -> Optional[Principal]:
@@ -66,7 +69,7 @@ class TokenStore:
         entry = self._tokens.pop(token, None)  # single use: gone whether or not it was valid
         if entry is None or entry.expires_at <= self._clock():
             return None
-        return Principal(fingerprint=entry.principal.fingerprint, name=entry.principal.name, via="token")
+        return Principal(fingerprint=entry.principal.fingerprint, name=entry.principal.name, via="token", info=entry.info)
 
     def drop_for_key(self, fingerprint: str) -> int:
         """Forget every token a key minted. Called when that key is removed: a

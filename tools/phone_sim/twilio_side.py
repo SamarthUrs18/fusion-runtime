@@ -130,15 +130,16 @@ Call = TwilioCall
 
 
 async def place_call(base_url: str, auth_token: str, playback: Playback, caller: str = "+15550100001",
-                     called: str = "+15550100999", **call_options):
+                     called: str = "+15550100999", token: Optional[str] = None, **call_options):
     """Ring fusion: the signed webhook, then the stream it asks for. Returns the open call, or raises
-    with what fusion answered instead."""
+    with what fusion answered instead. `token` is a session token with the call's own variables, for a
+    call your code placed (POST /v1/sessions)."""
     import httpx
     import websockets
 
     call_sid = "CA" + uuid.uuid4().hex
     params = call_parameters(call_sid, caller, called)
-    url = base_url.rstrip("/") + "/v1/phone/twilio"
+    url = base_url.rstrip("/") + "/v1/phone/twilio" + (f"?token={token}" if token else "")
     async with httpx.AsyncClient(timeout=10) as http:
         response = await http.post(url, data=params, headers={"X-Twilio-Signature": sign(auth_token, url, params)})
     if response.status_code != 200:

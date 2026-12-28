@@ -15,6 +15,7 @@ bypass is a suggestion, and inside a container the process usually has to bind
 import ipaddress
 import logging
 import re
+from dataclasses import replace
 from typing import Optional
 
 from fusion_runtime.security.keys import KeySet, Principal
@@ -134,7 +135,8 @@ class Authenticator:
                         "a proxy in front of the server.",
                 )
             if is_loopback(client_host):
-                return LOOPBACK
+                known = self.tokens.redeem(token) if token and allow_token else None
+                return replace(LOOPBACK, info=known.info) if known is not None else LOOPBACK
             raise Unauthorized(
                 "this server has no keys configured, so it answers on localhost only",
                 fix="Generate one with `frun key new`, then set FUSION_ACCEPTED_KEYS before "

@@ -215,7 +215,8 @@ agent = Agent(
 - **`call.caller` and `call.called`** are the two phone numbers, as the provider writes them, and
   `call.via` is `twilio`, `exotel`, `plivo` or `websocket`. A caller's number can be faked: use it to
   find an order, not to prove who someone is. It isn't logged, unless you log content.
-- **`call.info`** is a dict for anything you want to remember during the call.
+- **`call.info`** is a dict for anything you want to remember during the call. It starts with the call's
+  own [variables](#names-dates-and-other-variables), if it has any.
 - **`call.end()`** ends the call from a tool of your own, once its result has been said.
 - **The goodbye is heard first.** The call closes after the agent's last words have played. If the
   caller talks over them, they have more to say, and the call goes on.
@@ -225,6 +226,43 @@ agent = Agent(
 
 On Twilio and Plivo, the call is over when fusion closes it. On Exotel, the call flow moves on to the
 applet after Voicebot, so make that one a hang-up.
+
+### Names, dates and other variables
+
+`{{name}}` in the greeting or the prompt is filled in for each call:
+
+```python
+agent = Agent(
+    greeting="Hi {{name}}, this is ShopKart. How can I help?",
+    prompt="You are the order line for ShopKart. You're talking to {{name}}. It is {{time}} on {{date}}.",
+    variables={"name": "there"},        # what a call without its own says: "Hi there"
+    timezone="Asia/Kolkata",            # whose date and time; a rented server's own is usually UTC
+)
+```
+
+- **`{{date}}` and `{{time}}`** are always there: when the call started, as "Monday, 28 December 2026"
+  and "2:05 PM". Without them a model doesn't know what "next Tuesday" is.
+- **Any other name is yours**, and needs a default. An agent that uses one without it doesn't start,
+  so a caller never hears the braces.
+- **A call brings its own** with a session token: your backend asks for the token, says who it's for,
+  and gives the page the link as usual.
+
+  ```bash
+  curl -X POST https://<server>/v1/sessions -H "Authorization: Bearer $FUSION_API_KEY" \
+       -H "Content-Type: application/json" -d '{"variables": {"name": "Asha", "order_id": 1042}}'
+  ```
+
+  Tools and brains read the same values as `call.info["order_id"]`. A page can't set them itself.
+- **For a phone call your code places** on Twilio or Plivo, add the token to the address the provider
+  asks for instructions: `https://<server>/v1/phone/twilio?token=...`. The values stay on your server;
+  the provider sees only the token. It must outlast the ringing: `"expires_in": 300`. fusion doesn't
+  place calls itself, and Exotel calls get the defaults.
+- **Try it:** `frun talk --var name=Asha`, or `frun token --var name=Asha` for a link.
+
+Sentences without variables are still made at start-up; one with a caller's name is made as the call
+begins, so it starts a little later. Values are never logged, only their names. They go into the
+model's instructions, so treat something a stranger typed into a form with care: a tool that changes
+things should check with your system, not with the prompt.
 
 ### Passing a call to a person
 
@@ -640,7 +678,7 @@ file are in [the docs](https://fusion-runtime.dev/docs#deploying).
 | | |
 |---|---|
 | `frun up [agent.py]` | Starts the server, and vLLM or SGLang if the agent names one. `--host`, `--port`, `--reload`, `--llm-log` |
-| `frun talk` | Talks to it from a terminal, with a latency summary per turn |
+| `frun talk` | Talks to it from a terminal, with a latency summary per turn. `--var name=Asha` fills in a variable |
 | `frun bench` | Several callers at once against a running server, and which stage they wait on |
 | `frun models list` / `pull` | What's available, and downloading it |
 | `frun key new` / `keys list` / `token` | Keys and browser tokens |

@@ -1,8 +1,11 @@
 """`frun talk`: talk to a running server with your microphone."""
 import os
 import sys
+from typing import Dict, List, Optional
 
 import typer
+
+from fusion_runtime.cli._common import VAR_HELP, read_variables
 
 # 127.0.0.1, not localhost: on macOS "localhost" resolves to IPv6 (::1) first, so a
 # stray IPv6 server on the same port answers instead of `frun up` (which binds IPv4).
@@ -22,6 +25,20 @@ def _audio_available() -> bool:
     return True
 
 
+def _url_with_variables(url: str, key: Optional[str], variables: Dict[str, str]) -> str:
+    """The voice WebSocket for a caller with these variables: they're left with the server, for a token."""
+    import httpx
+
+    address = "http" + url[len("ws"):]  # ws -> http, wss -> https
+    host = "/".join(address.split("/", 3)[:3])
+    response = httpx.post(f"{host}/v1/sessions", json={"variables": variables}, timeout=10,
+                          headers={"Authorization": f"Bearer {key}"} if key else {})
+    if response.status_code != 200:
+        typer.echo(f"Error: the server didn't take the variables (HTTP {response.status_code}): {response.text}", err=True)
+        raise typer.Exit(1)
+    return f"{url}{'&' if '?' in url else '?'}token={response.json()['token']}"
+
+
 def talk(
     url: str = typer.Option(DEFAULT_URL, "--url",
                             help="The server: ws://host:port/v1/voice/ws, or just http://host:port."),
@@ -36,8 +53,10 @@ def talk(
         None, "--key", help="The API key to present, when the server has authentication on. "
                             "Also: FUSION_API_KEY.",
     ),
+    var: List[str] = typer.Option(None, "--var", metavar="NAME=VALUE", help=VAR_HELP),
 ) -> None:
     """Talk to the server with your microphone and speakers. You can interrupt the bot."""
+    variables = read_variables(var)
     if not _audio_available():
         raise typer.Exit(1)
 
@@ -56,8 +75,17 @@ def talk(
 
     from fusion_runtime.security import client_key
 
-    client = _talk_client.VoiceChatClient(uri=url, echo_cancellation=echo_cancellation, verbose=verbose,
-                                          key=key or client_key(url))
+    key, uri = key or client_key(url), url
+    if variables:
+        import httpx
+
+        try:
+            uri, key = _url_with_variables(url, key, variables), None  # the token stands for the key from here
+        except httpx.HTTPError as e:
+            typer.echo(f"\nError: can't reach {url} ({e}).\n"
+                       "Is the server running? Start it in another terminal with: frun up", err=True)
+            raise typer.Exit(1)
+    client = _talk_client.VoiceChatClient(uri=uri, echo_cancellation=echo_cancellation, verbose=verbose, key=key)
     try:
         asyncio.run(client.run())
     except KeyboardInterrupt:

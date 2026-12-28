@@ -172,6 +172,9 @@ def up(
 
             profile = profile_config(config)
             has_tools = False
+        from fusion_runtime.agent import greeting_for
+
+        greeting = greeting_for(loaded if agent_file else None)  # $FUSION_GREETING may use a variable it can't
         llm = profile.llm
     except ValueError as e:  # AgentError is a ValueError
         typer.echo(f"Error: {e}", err=True)
@@ -308,10 +311,9 @@ def up(
 
     if banner.should_show(sys.stdout, json_logs=log_format is LogFormat.json):
         from fusion_runtime import __version__
-        from fusion_runtime.agent import greeting_for
 
-        rows, notes = _banner_rows(profile, llm, launch, agent_file, greeting_for(loaded if agent_file else None),
-                                   config, auth_state, browser_host, port, talk_hint, public)
+        rows, notes = _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state, browser_host,
+                                   port, talk_hint, public)
         banner.show(__version__, rows, notes)
     elif log_format is LogFormat.json:
         # A container's log is read by a machine: the same facts as one event, so every line is JSON.

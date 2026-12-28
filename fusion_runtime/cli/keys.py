@@ -4,8 +4,11 @@ A key is generated here, printed once and stored nowhere — the runtime reads i
 from the environment. Losing one means generating another, not recovering it.
 """
 import os
+from typing import List
 
 import typer
+
+from fusion_runtime.cli._common import VAR_HELP, read_variables
 
 keys_app = typer.Typer(help="Look at the keys this machine is configured with.", no_args_is_help=True)
 key_app = typer.Typer(help="Generate a key for a server to accept.", no_args_is_help=True)
@@ -84,6 +87,7 @@ def token(
         help="Seconds the link may wait to be opened (up to 3600). Default: the server's setting, "
              "60 s unless FUSION_SESSION_TOKEN_TTL_S says otherwise. It still works only once.",
     ),
+    var: List[str] = typer.Option(None, "--var", metavar="NAME=VALUE", help=VAR_HELP),
 ) -> None:
     """Mint a session token and print a console URL you can open.
 
@@ -98,15 +102,17 @@ def token(
     if public_url and not public_url.startswith(("http://", "https://")):  # before a token is spent on it
         typer.echo(f"Error: --public-url must start with https:// (or http://), got {public_url!r}", err=True)
         raise typer.Exit(1)
+    variables = read_variables(var)
     key = key or client_key(url)
     if not key:
         typer.echo(f"Error: no key given. Pass --key, or set {API_KEY_ENV} (a .env file works).\n"
                    "Don't have one? Generate it with: frun key new", err=True)
         raise typer.Exit(1)
     base = url.rstrip("/")
+    body = {**({"expires_in": expires_in} if expires_in else {}), **({"variables": variables} if variables else {})}
     try:
         response = httpx.post(f"{base}/v1/sessions", headers={"Authorization": f"Bearer {key}"}, timeout=10,
-                              json={"expires_in": expires_in} if expires_in else None)
+                              json=body or None)
     except httpx.HTTPError as e:
         typer.echo(f"Error: can't reach {base} ({e}). Is the server running? Start it with: frun up", err=True)
         raise typer.Exit(1)

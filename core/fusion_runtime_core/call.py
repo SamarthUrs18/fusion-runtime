@@ -71,7 +71,7 @@ class Call:
     via          "twilio", "exotel", "plivo", "websocket" (a browser, frun talk) or "app"
     provider_id  the phone provider's own id for the call (Twilio's CallSid)
     info         anything of yours: a user id, a plan. Tools and brains can read and change it, and
-                 it lasts as long as the call
+                 it lasts as long as the call. {{name}} in a greeting or prompt is info["name"]
     can_transfer whether this line can put the caller through to someone else
     id           the conversation's id, set when it starts: `session_id` in the logs
     """

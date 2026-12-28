@@ -406,8 +406,8 @@ def test_plivos_callers_are_forgotten_when_nobody_connects():
     answered = plivo.Answered(most=2)
     for i in range(3):
         answered.add(f"c-{i}", f"caller {i}", "us")
-    assert answered.take("c-0") == (None, None) and answered.take("c-2") == ("caller 2", "us")
-    assert answered.take("c-2") == (None, None)
+    assert answered.take("c-0") == (None, None, {}) and answered.take("c-2") == ("caller 2", "us", {})
+    assert answered.take("c-2") == (None, None, {})
 
 
 def test_when_the_agent_ends_the_call_the_line_is_closed(phone):

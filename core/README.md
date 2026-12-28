@@ -95,6 +95,10 @@ async for audio in voice.run(mic_chunks(), playing=speaker.is_playing):
 - **`run(..., call=Call(info={"user_id": 42}))`** tells the brain who this is: it reads
   `turn.call.info`. Keep the `Call` to end the conversation from your own code, such as a button
   (`call.end()`, from any thread).
+- **`{{name}}` in the greeting or `instructions`** is filled in from the same `info`:
+  `Voice(greeting="Hi {{name}}!", variables={"name": "there"}, ...)` says "Hi Asha!" with
+  `Call(info={"name": "Asha"})`, and "Hi there!" without. `{{date}}` and `{{time}}` are always there, on
+  this machine's clock unless you set `timezone="Asia/Kolkata"`.
 - **`await voice.talk_async()`** is `talk()` for async code and notebooks.
 
 **Echo.** In an app that plays through speakers, the agent's voice comes back into the microphone.

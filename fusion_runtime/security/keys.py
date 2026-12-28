@@ -16,9 +16,9 @@ in their password manager without either of us handling the secret.
 import hashlib
 import hmac
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Dict, Iterable, List, Optional, Tuple
+from typing import Any, Dict, Iterable, List, Mapping, Optional, Tuple
 
 KEY_PREFIX = "frun_"
 # Short enough to brute force is worse than no key at all, because it reads as
@@ -37,6 +37,8 @@ class Principal:
     fingerprint: str
     name: Optional[str] = None
     via: str = "key"  # key | token | loopback
+    # What the backend that asked for a token said about this caller: {"name": "Asha"}. Never logged
+    info: Mapping[str, Any] = field(default_factory=dict, compare=False, repr=False)
 
     @property
     def label(self) -> str:
