@@ -547,7 +547,7 @@ def test_naming_a_service_in_agent_py():
                      tts=TTS("sarvam:bulbul:v4-flash", speaker="simran_en_customer", pace=1.1, language_code="hi-IN"))
     assert (stt.runtime, stt.model, stt.options["language"]) == ("sarvam", "saaras:v4", "hi")
     assert (tts.model, tts.options["voice"], tts.options["speed"]) == ("bulbul:v4-flash", "simran_en_customer", 1.1)
-    _, tts = specs(tts="sarvam:bulbul:v3")
+    _, tts = specs(stt="deepgram:nova-3", tts="sarvam:bulbul:v3")
     assert not tts.options.get("voice"), "a Kokoro voice's name isn't sent to a service"
 
 
