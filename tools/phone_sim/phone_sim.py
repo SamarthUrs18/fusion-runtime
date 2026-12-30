@@ -26,6 +26,7 @@ import exotel_side  # noqa: E402
 import phone_call  # noqa: E402
 import plivo_side  # noqa: E402
 import twilio_side  # noqa: E402
+import vobiz_side  # noqa: E402
 
 PHONE_RATE = phone_call.PHONE_RATE
 FRAME = phone_call.FRAME_SAMPLES  # 20 ms of 8 kHz samples
@@ -35,6 +36,8 @@ PROVIDERS = {
     "twilio": (twilio_side, "FUSION_TWILIO_AUTH_TOKEN", "the Twilio auth token the server checks"),
     "exotel": (exotel_side, "FUSION_API_KEY", "one of the server's keys, as in the Voicebot applet's URL"),
     "plivo": (plivo_side, "FUSION_PLIVO_AUTH_TOKEN", "the Plivo auth token the server checks"),
+    # not built in: the agent brings it, see examples/vobiz_phone
+    "vobiz": (vobiz_side, "VOBIZ_AUTH_TOKEN", "the Vobiz auth token the agent checks"),
 }
 
 
@@ -191,7 +194,7 @@ def parse(argv=None):
     parser.add_argument("--provider", choices=sorted(PROVIDERS), default="twilio", help="whose call to play (twilio)")
     parser.add_argument("--auth-token", help="the provider's secret: the Twilio or Plivo auth token, or for Exotel "
                                              "a fusion key (default: $FUSION_TWILIO_AUTH_TOKEN, "
-                                             "$FUSION_PLIVO_AUTH_TOKEN or $FUSION_API_KEY)")
+                                             "$FUSION_PLIVO_AUTH_TOKEN, $FUSION_API_KEY or $VOBIZ_AUTH_TOKEN)")
     parser.add_argument("--say", metavar="WAV", help="play this recording as the caller instead of the microphone")
     parser.add_argument("--listen", type=float, default=15.0, help="with --say: seconds to wait for the answer")
     parser.add_argument("--record", metavar="WAV", help="save what the agent said, at phone quality")

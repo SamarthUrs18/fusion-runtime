@@ -46,6 +46,7 @@ python3 tools/phone_sim/phone_sim.py --say question.wav --record agent.wav
 | Option | |
 |---|---|
 | `--url` | the fusion server (default `http://127.0.0.1:8000`) |
+| `--provider` | `twilio` (default), `exotel`, `plivo`, or `vobiz` with [examples/vobiz_phone](../../examples/vobiz_phone) |
 | `--say WAV` | play this recording as the caller instead of the microphone (any rate, mono or stereo) |
 | `--listen S` | with `--say`, how long to wait for the answer (15 s) |
 | `--record WAV` | save the agent's side of the call, at 8 kHz, as the caller heard it |

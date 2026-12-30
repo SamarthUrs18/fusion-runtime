@@ -52,6 +52,9 @@ _EXPORTS = {
     "transfer_to": "fusion_runtime.tools",
     "Call": "fusion_runtime_core.call",
     "current_call": "fusion_runtime_core.call",
+    "PhoneProvider": "fusion_runtime.phone.provider",
+    "PhoneCall": "fusion_runtime.phone.provider",
+    "PhoneRequest": "fusion_runtime.phone.provider",
     "PipelineOrchestrator": "fusion_runtime.engine",
     "run_single_turn": "fusion_runtime.engine",
 }
@@ -72,6 +75,7 @@ if TYPE_CHECKING:  # let editors and type checkers see the real names
         VADConfig,
     )
     from fusion_runtime.engine import PipelineOrchestrator, run_single_turn
+    from fusion_runtime.phone.provider import PhoneCall, PhoneProvider, PhoneRequest
     from fusion_runtime.tools import Tool, hang_up, tool, transfer_to
     from fusion_runtime_core.call import Call, current_call
     from fusion_runtime_core.contract.stt import TranscribePace

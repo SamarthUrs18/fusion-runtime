@@ -4,6 +4,8 @@ FastAPI Server - HTTP/WebSocket API for fusion-runtime
 import asyncio
 import base64
 import contextlib
+import inspect
+import json
 import os
 import platform
 import time
@@ -11,7 +13,8 @@ import uuid
 from collections import OrderedDict
 from dataclasses import replace
 from pathlib import Path
-from typing import Dict, Optional, Union
+from typing import Dict, Optional, Tuple, Union
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from fastapi import Depends, FastAPI, HTTPException, Request, WebSocket
 from fastapi.responses import HTMLResponse, JSONResponse, Response
@@ -23,7 +26,9 @@ from fusion_runtime.config import PUBLIC_URL_ENV, load_profile
 from fusion_runtime.engine import BargeInState, PipelineOrchestrator
 from fusion_runtime.engine.audio_format import BadAudioFormat
 from fusion_runtime.env import load_env_file
-from fusion_runtime.phone import exotel, plivo, twilio
+from fusion_runtime.phone import custom, exotel, plivo, twilio
+from fusion_runtime.phone.link import NotThisProvider
+from fusion_runtime.phone.provider import PhoneCall, PhoneProvider, PhoneRequest, has_webhook
 from fusion_runtime.security import (
     ALLOWED_ORIGINS_ENV,
     Authenticator,
@@ -83,8 +88,6 @@ def _fastapi_options() -> dict:
     that answered nothing. fusion reports through its own telemetry (events,
     /metrics), so FastAPI's is switched off. Older FastAPI has no such option.
     """
-    import inspect
-
     if "telemetry" in inspect.signature(FastAPI.__init__).parameters:
         return {"telemetry": {"tracing": False, "metrics": False, "logs": False}}
     return {}
@@ -835,7 +838,9 @@ async def twilio_stream(websocket: WebSocket):
             await websocket.close(code=1008)
         return
     principal = auth.tokens.redeem(start.parameters.get("token"))
-    if principal is None:
+    # Only a token our reply to Twilio's webhook carried. A website visitor's session token is as valid,
+    # but its holder would be saying here which number they call from, and tools believe call.caller
+    if principal is None or principal.fingerprint != twilio.PRINCIPAL.fingerprint:
         telemetry.emit("auth.failed", level="warning", stage="server", path=twilio.STREAM_PATH,
                        client=_client_host(websocket), reason="no valid session token in the stream's start",
                        call_sid=start.call_sid)
@@ -957,6 +962,186 @@ async def plivo_stream(websocket: WebSocket):
     await _phone_call(plivo.PlivoLink(websocket, start, pipeline_rate=orchestrator.config.sample_rate,
                                       reply_rate=orchestrator.config.tts.sample_rate,
                                       caller=caller, called=called), replace(plivo.PRINCIPAL, info=info))
+
+
+# ---- phone companies of the agent's own: Agent(phone=[...]), fusion_runtime.phone.provider ----
+
+MAX_WEBHOOK_BYTES = 64 * 1024  # a call's details are a few hundred
+# Calls answered and not connected yet, by the token in the stream address given for each: who is
+# calling, which a stream often doesn't say. An abandoned one is dropped once there are newer ones.
+_ringing: "OrderedDict[str, Tuple[str, PhoneCall]]" = OrderedDict()  # token -> (company, call)
+MAX_RINGING = 1000
+
+
+class _ProviderFailed(Exception):
+    """The agent's own phone code raised; it's in the log."""
+
+
+def _phone_provider(name: str) -> Optional[PhoneProvider]:
+    return next((p for p in agent.phone if p.name == name), None) if agent is not None else None
+
+
+def _connect_ringing(provider: PhoneProvider, token: Optional[str]) -> Tuple[Optional[Principal], Optional[PhoneCall]]:
+    """Spend the token a call was answered with. Only one this company's webhook was given: a website
+    visitor holds a session token too, and with it could claim here to be calling from any number."""
+    name, call = _ringing.pop(token or "", (None, None))
+    if name != provider.name:
+        return None, None
+    return auth.tokens.redeem(token), call
+
+
+async def _ask(provider: PhoneProvider, step: str, *args):
+    try:
+        said = getattr(provider, step)(*args)
+        return await said if inspect.isawaitable(said) else said
+    except Exception as e:
+        telemetry.emit("phone.provider_failed", level="error", stage="server", provider=provider.name, step=step,
+                       error=describe_error(e, "server"), hint=f"{type(provider).__name__}.{step} raised this")
+        raise _ProviderFailed from e
+
+
+def _provider_principal(provider: PhoneProvider) -> Principal:
+    return Principal(fingerprint=provider.name, name=provider.name, via=provider.name)
+
+
+async def _phone_principal(provider: PhoneProvider, scope, request: PhoneRequest) -> Optional[Principal]:
+    """Who this is: one of fusion's keys, as Basic or Bearer, or the company by its own signature."""
+    header = scope.headers.get("authorization")
+    secret = exotel.basic_password(header) or bearer(header)
+    known = auth.keys.verify(secret) if secret and auth.enabled else None
+    if known is not None:
+        return known
+    return _provider_principal(provider) if await _ask(provider, "check", request) else None
+
+
+async def _webhook_request(request: Request) -> Optional[PhoneRequest]:
+    """The webhook as the agent's code sees it, or None when it's too large to be one."""
+    body = b""
+    async for chunk in request.stream():
+        body += chunk
+        if len(body) > MAX_WEBHOOK_BYTES:
+            return None
+    kind = request.headers.get("content-type", "").partition(";")[0].strip().lower()
+    fields, data = dict(request.query_params) if request.method == "GET" else {}, None
+    if kind == "application/x-www-form-urlencoded":
+        fields = dict(parse_qsl(body.decode("utf-8", "replace"), keep_blank_values=True))
+    elif body and (kind == "application/json" or kind.endswith("+json")):
+        with contextlib.suppress(ValueError):
+            data = json.loads(body)
+    return PhoneRequest(url=_request_url(request), method=request.method, headers=request.headers, fields=fields,
+                        json=data, body=body, client=_rate_address(request))
+
+
+def _provider_reply(provider: PhoneProvider, said) -> Response:
+    if said is None:
+        return Response(status_code=200)
+    return Response(said, media_type=provider.media_type) if isinstance(said, str) else JSONResponse(said)
+
+
+def _no_such_phone(name: str) -> JSONResponse:
+    return JSONResponse(status_code=404, content={"error": {
+        "code": "no_such_phone_provider", "message": f"this agent has no phone company called {name[:32]!r}",
+        "fix": "Add it to the agent file: Agent(phone=[...])."}})
+
+
+@app.api_route("/v1/phone/{name}", methods=["GET", "POST"], include_in_schema=False)
+async def provider_webhook(name: str, request: Request):
+    """A webhook from a phone company of the agent's own: check it, and have it stream the call to us."""
+    provider = _phone_provider(name)
+    if provider is None or not has_webhook(provider):
+        return _no_such_phone(name)
+    try:
+        asked = await _webhook_request(request)
+        if asked is None:
+            return JSONResponse(status_code=413, content={"error": {"code": "too_large", "message": "too large for a webhook"}})
+        try:
+            rate.check(_rate_address(request))
+        except OverLimit as e:
+            return await _all_lines_busy(provider, asked, e.reason)
+        principal = await _phone_principal(provider, request, asked)
+        if principal is None:
+            telemetry.emit("auth.failed", level="warning", stage="server", path=request.url.path,
+                           client=_client_host(request), checked_url=urlunsplit(urlsplit(asked.url)._replace(query="")),
+                           reason=f"{type(provider).__name__}.check said no, and there's no fusion key with it",
+                           hint=f"check the company's secret, and that {PUBLIC_URL_ENV} is the address it calls")
+            with contextlib.suppress(OverLimit):
+                auth_failures.check(_rate_address(request))
+            return JSONResponse(status_code=403, content={"error": {"code": "auth_failed",
+                                                                    "message": f"not a request from {provider.name}"}})
+        call = await _ask(provider, "ringing", asked)
+        if call is None:
+            return Response(status_code=200)  # news of a call, not a call
+        if slots.in_use >= limits.max_sessions:
+            return await _all_lines_busy(provider, asked, "server_full", call.id)
+        telemetry.emit("phone.incoming", stage="server", provider=provider.name, call_sid=call.id,
+                       **telemetry.content(call.caller, "caller"))
+        token = auth.tokens.mint(principal, info=_about_this_call(request, provider.name, call.id)).token
+        _ringing[token] = (provider.name, call)
+        while len(_ringing) > MAX_RINGING:
+            _ringing.popitem(last=False)
+        address = urlsplit(asked.url)
+        stream = urlunsplit(("wss" if address.scheme == "https" else "ws", address.netloc,
+                             f"/v1/phone/{provider.name}/stream", f"token={token}", ""))
+        return _provider_reply(provider, await _ask(provider, "answer", asked, stream))
+    except _ProviderFailed:
+        return JSONResponse(status_code=503, content={"error": {
+            "code": "phone_provider_failed", "message": "this server couldn't handle the call; its log says why"}})
+
+
+async def _all_lines_busy(provider: PhoneProvider, asked: PhoneRequest, reason: str, call_id: Optional[str] = None) -> Response:
+    telemetry.emit("session.rejected", level="warning", stage="server", reason=reason, transport=provider.name,
+                   call_sid=call_id)
+    said = await _ask(provider, "busy", asked)
+    return _provider_reply(provider, said) if said is not None else Response(status_code=503)
+
+
+@app.websocket("/v1/phone/{name}/stream")
+async def provider_stream(websocket: WebSocket, name: str):
+    """A call's audio, from a phone company of the agent's own."""
+    provider = _phone_provider(name)
+    path = websocket.url.path
+    try:
+        rate.check(_rate_address(websocket))
+    except OverLimit:
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1013)
+        return
+    if provider is None:
+        with contextlib.suppress(Exception):
+            await _refuse_phone_stream(websocket, path, "this agent has no such phone company")
+        return
+    token = websocket.query_params.get("token")
+    principal, ringing = _connect_ringing(provider, token)
+    try:
+        if principal is None:
+            principal = await _phone_principal(provider, websocket, PhoneRequest(
+                url=_request_url(websocket), headers=websocket.headers, fields=dict(websocket.query_params),
+                client=_rate_address(websocket), is_stream=True))
+    except _ProviderFailed:
+        with contextlib.suppress(Exception):
+            await websocket.close(code=1011)
+        return
+    if principal is None and token:
+        with contextlib.suppress(Exception):
+            await _refuse_phone_stream(websocket, path, "the token in the stream's address isn't valid, or was used already")
+        return
+    await websocket.accept()
+    try:
+        started = await custom.read_start(websocket, provider)
+        if principal is None:  # some companies pass it on in their first message instead
+            principal, ringing = _connect_ringing(provider, started.token)
+        if principal is None:
+            raise NotThisProvider("nothing shows who opened the stream: no token, no key, and check said no")
+    except NotThisProvider as e:
+        with contextlib.suppress(Exception):
+            await _refuse_phone_stream(websocket, path, str(e))
+        return
+    # The webhook was checked, so its numbers come first
+    call = replace(started, token=None, id=started.id or (ringing.id if ringing else ""),
+                   caller=(ringing.caller if ringing else None) or started.caller,
+                   called=(ringing.called if ringing else None) or started.called)
+    await _phone_call(custom.ProviderLink(websocket, provider, call, pipeline_rate=orchestrator.config.sample_rate,
+                                          reply_rate=orchestrator.config.tts.sample_rate), principal)
 
 
 async def _voice_session(link: Link, principal: Principal) -> None:

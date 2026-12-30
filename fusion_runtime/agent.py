@@ -285,6 +285,9 @@ class Agent:
     # call.info. {{date}} and {{time}} are when the call started, in `timezone` ("Asia/Kolkata").
     variables: Optional[Mapping[str, Any]] = None
     timezone: Optional[str] = None
+    # Phone companies of your own, besides Twilio, Exotel and Plivo: phone=[Vobiz()], where Vobiz is a
+    # PhoneProvider in a file next to this one (fusion_runtime.phone.provider).
+    phone: Sequence[Any] = ()
 
     def __post_init__(self) -> None:
         if not isinstance(self.prompt, str) or not self.prompt.strip():
@@ -315,6 +318,12 @@ class Agent:
         try:
             self.tools = as_tools(self.tools)
         except ToolError as e:
+            raise AgentError(str(e)) from None
+        from fusion_runtime.phone.provider import check_providers
+
+        try:
+            self.phone = check_providers(self.phone)
+        except ValueError as e:
             raise AgentError(str(e)) from None
 
     def _check_brain(self) -> None:
@@ -472,6 +481,7 @@ class Agent:
             "tools": [t.name for t in self.tools] or None,
             "greeting_chars": len(self.greeting) if self.greeting else None,
             "variables": sorted(self.words.defaults) or None,
+            "phone": [provider.name for provider in self.phone] or None,
             "profile": self.profile,
         }.items() if v is not None}
 

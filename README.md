@@ -226,7 +226,8 @@ agent = Agent(
   caller hangs up, or after 60 s without speech (`FUSION_MAX_SILENCE_S`).
 
 On Twilio and Plivo, the call is over when fusion closes it. On Exotel, the call flow moves on to the
-applet after Voicebot, so make that one a hang-up.
+applet after Voicebot, so make that one a hang-up. A [company of your own](#a-phone-company-fusion-doesnt-know)
+does whatever its reply says comes after the stream.
 
 ### Names, dates and other variables
 
@@ -255,7 +256,7 @@ The caller's name is {{name}} ("there" means you don't know it).""",
   ```
 
   Tools and brains read the same values as `call.info["order_id"]`. A page can't set them itself.
-- **For a phone call your code places** on Twilio or Plivo, add the token to the address the provider
+- **For a phone call your code places** on Twilio, Plivo or a [company of your own](#a-phone-company-fusion-doesnt-know), add the token to the address the provider
   asks for instructions: `https://<server>/v1/phone/twilio?token=...`. The values stay on your server;
   the provider sees only the token. It must outlast the ringing: `"expires_in": 300`. fusion doesn't
   place calls itself, and Exotel calls get the defaults.
@@ -393,6 +394,8 @@ fusion, and the agent answers it. Twilio, Exotel and Plivo:
 | Exotel | a Voicebot applet in the call flow: `wss://fusion:<key>@<server>/v1/phone/exotel/stream?sample-rate=16000` | `FUSION_ACCEPTED_KEYS`, with the key in that URL |
 | Plivo | the number's answer URL: `https://<server>/v1/phone/plivo` (POST) | `FUSION_PLIVO_AUTH_TOKEN`: the account's auth token |
 
+Using another company? [Add it yourself](#a-phone-company-fusion-doesnt-know), from a file next to your agent.
+
 Each request is checked before a call is taken: Twilio's webhook signature, the key in Exotel's
 URL, Plivo's signature on the stream. Behind a proxy, set `FUSION_PUBLIC_URL` to the address the
 provider calls (on a Runpod pod `frun up` sets it), since that's the address they sign.
@@ -438,6 +441,47 @@ still writes words for those ("Thank you." for a 160 ms sound as a phone call co
 with less than 250 ms of speech in it is dropped and logged as `turn.too_short`. Short real words
 are longer: a caller's "Okay" measured 480 ms. `vad=VAD(min_speech_ms=...)` changes it, and 0 turns
 it off.
+
+### A phone company fusion doesn't know
+
+Any company that streams a call's audio over a WebSocket, as JSON messages, can be added from a file
+next to your agent. fusion itself doesn't change:
+
+```python
+from vobiz import Vobiz          # vobiz.py, in the same folder
+
+agent = Agent(prompt="...", phone=[Vobiz()])
+```
+
+That file says how the company's requests and messages look:
+
+```python
+class Vobiz(PhoneProvider):      # from fusion_runtime import PhoneCall, PhoneProvider
+    name = "vobiz"               # its webhook is https://<server>/v1/phone/vobiz
+
+    def check(self, request): ...               # is this really from them? Compare their signature
+    def ringing(self, request): ...             # which call: PhoneCall(id=..., caller=..., called=...)
+    def answer(self, request, stream_url): ...  # the reply that streams the call to stream_url
+
+    def started(self, message): ...             # the stream's first message, as a PhoneCall
+    def heard(self, message): ...               # ("audio", base64), ("played", name), ("key", "5") or None
+    def play(self, audio, call): ...            # their message to play audio to the caller,
+    def mark(self, name, call): ...             # to say when it has been played,
+    def clear(self, call): ...                  # and to drop the rest when the caller interrupts
+```
+
+fusion does the rest: converting the audio, interruption, limits, logs, `call.caller`, variables and
+hanging up. [`examples/vobiz_phone`](https://github.com/SamarthUrs18/fusion-runtime/tree/main/examples/vobiz_phone)
+is a whole one, for Vobiz in India: written from their documentation and tested with the simulator,
+not yet on a real number.
+
+- **Nobody gets in without a check.** `check` says no until you write one. After it passes, the
+  address in `stream_url` carries a single-use token, so give the company all of it. A company that
+  can't sign its requests can send one of fusion's keys instead (Basic or Bearer).
+- **Audio** is 8 kHz μ-law unless you set `audio = "pcm16"` and `rate` (8000, 16000 or 24000).
+- **Mistakes show when the agent starts**, where they can: a missing method, or a message that isn't
+  JSON. One during a call is logged as `phone.provider_failed`.
+- **Not covered:** SIP, companies that send raw audio instead of JSON, and passing a call to a person.
 
 ### Numbers read out in pieces
 
