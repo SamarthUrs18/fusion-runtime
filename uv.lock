@@ -499,7 +499,7 @@ wheels = [
 
 [[package]]
 name = "fusion-runtime"
-version = "0.1.6"
+version = "0.1.7"
 source = { editable = "." }
 dependencies = [
     { name = "fastapi" },
@@ -609,7 +609,7 @@ provides-extras = ["cuda", "dev", "talk", "examples", "all"]
 
 [[package]]
 name = "fusion-runtime-core"
-version = "0.1.6"
+version = "0.1.7"
 source = { editable = "core" }
 dependencies = [
     { name = "numpy", version = "2.4.6", source = { registry = "https://pypi.org/simple" }, marker = "python_full_version < '3.12'" },

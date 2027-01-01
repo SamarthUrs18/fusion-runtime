@@ -152,7 +152,7 @@ speaker.on_playing = barge_in.set_playing   # your speaker reports when it start
 
 def on_event(event):
     if event["type"] == "interrupted":
-        speaker.flush()               # the user talked over her: stop playing, now
+        speaker.flush()               # the user talked over it: stop playing, now
 
 async for audio in engine.run_pipeline(microphone_chunks(), system_prompt="...",
                                        barge_in=barge_in, on_event=on_event):
@@ -244,7 +244,7 @@ from fusion_runtime_core import current_call
 def finish() -> str:
     """End the conversation, once the person has nothing else."""
     current_call().end()
-    return "Say a short goodbye."
+    return "Done: the conversation ends after your goodbye."
 ```
 
 A plain `def` brain (or one that returns a plain iterator) runs on worker threads, so a blocking

@@ -20,20 +20,23 @@ about 870 ms from your last syllable to the first audio of the reply — the dif
 silence wait you can configure. Medians of 31 turns on real calls, tool lookups included.
 Interruptions are honoured mid-sentence.
 
-**Bring your own agent.** Already have one? `pip install fusion-runtime-core` puts the voice layer
-in front of it: voice detection, turn taking and interruptions, with numpy and onnxruntime only.
-Speech models and the microphone are optional extras, and nothing needs torch. Your agent keeps its
-own memory and tools.
+**Bring your own agent.** Already have one, in LangGraph or your own code? `Agent(brain=graph)` lets it
+answer calls, and it keeps its own model, memory and tools. Building an app instead?
+`fusion-runtime-core` is the voice engine alone: voice detection, turn taking and interruptions, with
+numpy and onnxruntime only.
+[An agent you already have →](#an-agent-you-already-have) ·
 [The voice engine →](#just-the-voice-engine-fusion-runtime-core)
 
 **Answers real phone calls.** Point your own Twilio number at it (Exotel and Plivo too), and the
 agent answers on your GPU. Tested on real Twilio calls: the caller asks about an order, the agent
-looks it up and changes the delivery with tools mid-call, and the caller can cut in.
+looks it up and changes the delivery with tools mid-call, and the caller can cut in. Asked for a
+person, it puts them through, and takes a message if nobody answers.
 [Phone calls →](#phone-calls)
 
 **Sixteen callers on one GPU.** On an RTX 4090 with a 7B model on vLLM, eight callers hear a reply
-about 1.4 s after their question ends and sixteen about 2 s, with every turn answered. Whisper takes several callers in one pass, Kokoro speaks several sentences at once, and
-speech can come from any OpenAI-compatible server instead.
+about 1.4 s after their question ends and sixteen about 2 s, with every turn answered. Whisper takes
+several callers in one pass, Kokoro speaks several sentences at once, and speech can come from any
+OpenAI-compatible server instead.
 [Several callers at once →](#several-callers-at-once)
 
 ## Quickstart

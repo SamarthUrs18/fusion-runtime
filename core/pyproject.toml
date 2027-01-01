@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "fusion-runtime-core"
 # Released together with fusion-runtime, always at the same version.
-version = "0.1.6"
+version = "0.1.7"
 description = "The voice layer for any agent: turn taking, interruptions, echo cancellation and voice detection. Bring your own brain."
 authors = [{ name = "Samarth Urs", email = "hello@fusion-runtime.dev" }]
 readme = "README.md"

@@ -140,7 +140,7 @@ class Speaker:
     def play(self, pcm: bytes):
         self.queued.extend(pcm)
 
-    def flush(self):  # the user talked over her: what hasn't played yet is dropped
+    def flush(self):  # the user talked over it: what hasn't played yet is dropped
         self.queued.clear()
 
     async def run(self):

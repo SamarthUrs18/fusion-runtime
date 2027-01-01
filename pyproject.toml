@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "fusion-runtime"
-version = "0.1.6"
+version = "0.1.7"
 description = "Self-hosted voice agent runtime: speech-to-text, LLM and text-to-speech on your own GPU, with tools"
 authors = [{ name = "Samarth Urs", email = "hello@fusion-runtime.dev" }]
 readme = "README.md"
@@ -17,7 +17,7 @@ dependencies = [
     # The real-time voice engine (turn taking, interruptions, echo cancellation, voice
     # detection), with its speech runtimes, model catalog and downloads ([speech]: faster-whisper,
     # kokoro-onnx, huggingface-hub). Same repo (core/), released together, always the same version.
-    "fusion-runtime-core[speech]==0.1.6",
+    "fusion-runtime-core[speech]==0.1.7",
     "fastapi>=0.110.0",
     "uvicorn[standard]>=0.29.0",
     "pydantic>=2.7.0",
