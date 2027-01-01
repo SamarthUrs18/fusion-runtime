@@ -30,6 +30,11 @@ Tool calling uses the OpenAI format: tools go out as `tools`, and the calls
 stream back in pieces (`delta.tool_calls`), which are joined here and handed
 over whole on the last chunk. vLLM needs `--enable-auto-tool-choice` and a
 `--tool-call-parser` for the model; llama-server needs `--jinja`.
+
+A small model sometimes garbles a call: it says "let me check", then writes something the server
+can't read as a call and leaves out, so nothing is looked up and the caller waits in silence. On a
+server of your own that counts tokens (vLLM), that shows: more was written than was sent. The
+model is then asked again for the call alone (`llm.tool_call_recovered` in the log).
 """
 import asyncio
 import contextlib
@@ -64,6 +69,9 @@ OPTIONS = ("model_name", "api_key_env", "timeout_s", "verify", "max_concurrency"
 # Sampling for the warm-up request: fusion-runtime's LLMConfig defaults (a test keeps them in step)
 WARMUP_TEMPERATURE, WARMUP_TOP_P = 0.7, 0.9
 WARMUP_TIMEOUT_S = 300.0
+# A reply with this many more tokens than its words has had a tool call left out of it. One more is normal:
+# the token that ends it. Qwen 2.5 7B's shortest garbled call was 5 (1 Jan)
+LEFT_OUT_TOKENS = 4
 # Settings a model may refuse, and the words a refusal uses (OpenAI: "Unsupported parameter: 'max_tokens' is
 # not supported with this model", "Unsupported value: 'temperature' does not support 0.7 with this model")
 OPTIONAL_SETTINGS = ("max_tokens", "temperature", "top_p")
@@ -122,6 +130,7 @@ class OpenAIHTTPLLM(LLMRuntime):
         self.transport: Optional[httpx.AsyncBaseTransport] = None  # tests plug in a fake server here
         self._health = Health("down", "not loaded")
         self._refused: Set[str] = set()  # settings this model turned out not to take
+        self._counts_tokens = False  # the server tells how many tokens a text is: a garbled tool call can be noticed
 
     @property
     def model_name(self) -> Optional[str]:
@@ -161,6 +170,18 @@ class OpenAIHTTPLLM(LLMRuntime):
         self._health = Health("ok")
         if self.spec.options.get("warmup", False):
             await self._warm_up(float(self.spec.options.get("warmup_timeout_s", WARMUP_TIMEOUT_S)))
+            self._counts_tokens = await self._tokens_in("Hi") is not None
+
+    async def _tokens_in(self, text: str) -> Optional[int]:
+        """How many tokens the server makes of a text, or None if it doesn't say (only vLLM's way of asking is known)."""
+        url = httpx.URL(self.spec.model).copy_with(path="/tokenize", query=None)
+        try:
+            response = await self.client.post(url, json={"model": self.model_name, "prompt": text,
+                                                         "add_special_tokens": False}, timeout=2.0)
+            count = response.json().get("count") if response.is_success else None
+        except (httpx.HTTPError, ValueError, AttributeError):
+            return None
+        return count if isinstance(count, int) else None
 
     async def _warm_up(self, timeout_s: float) -> None:
         """One tiny request before callers arrive. A slow one is reported; a failed one doesn't stop loading.
@@ -262,6 +283,10 @@ class OpenAIHTTPLLM(LLMRuntime):
                 "name": t.name, "description": t.description, "parameters": t.parameters}} for t in request.tools]
             fields["tool_choice"] = "auto"
 
+        notices_garbled = bool(request.tools) and self._counts_tokens
+        if notices_garbled:
+            fields["stream_options"] = {"include_usage": True}
+        said = ""
         while True:  # again only when the model refused a setting: at most once for each of them
             refused = False
             async with contextlib.aclosing(self._stream(request, fields)) as chunks:
@@ -269,9 +294,49 @@ class OpenAIHTTPLLM(LLMRuntime):
                     if chunk is None:
                         refused = True
                         break
+                    if notices_garbled:
+                        said += chunk.text
+                        if chunk.finish_reason and not chunk.tool_calls:
+                            calls = await self._call_left_out(request, fields, said, chunk)
+                            if calls:
+                                chunk = LLMChunk(text=chunk.text, tool_calls=calls, finish_reason="tool_calls",
+                                                 usage=chunk.usage)
                     yield chunk
             if not refused:
                 return
+
+    async def _call_left_out(self, request: LLMRequest, fields: Dict[str, Any], said: str,
+                             last: LLMChunk) -> Tuple[ToolCall, ...]:
+        """The tool call this reply should have ended with, asked for again when it was garbled; () when it wasn't."""
+        from fusion_runtime_core.telemetry import telemetry
+
+        usage = last.usage or {}
+        wrote = usage.get("written_tokens") or 0
+        if wrote - usage.get("completion_tokens", 0) < LEFT_OUT_TOKENS:
+            return ()
+        # Pieces can hold several tokens when the server is busy, so that alone doesn't prove it
+        spoken = await self._tokens_in(said)
+        if spoken is None or wrote - spoken < LEFT_OUT_TOKENS:
+            return ()
+        again = {**fields, "tool_choice": "required"}
+        if said.strip():
+            again["messages"] = [*fields["messages"], {"role": "assistant", "content": said.strip()}]
+        calls: Tuple[ToolCall, ...] = ()
+        try:
+            async with contextlib.aclosing(self._stream(request, again)) as chunks:
+                async for chunk in chunks:
+                    calls = calls or (chunk.tool_calls if chunk is not None else ())
+        except Cancelled:
+            raise
+        except AdapterError as e:
+            telemetry.emit("llm.tool_call_lost", level="warning", stage="llm", model=self.model_name, error=str(e),
+                           left_out_tokens=wrote - spoken, hint="the model garbled a tool call, and asking again failed")
+            return ()
+        telemetry.emit("llm.tool_call_recovered" if calls else "llm.tool_call_lost", level="warning", stage="llm",
+                       model=self.model_name, tools=[call.name for call in calls] or None, left_out_tokens=wrote - spoken,
+                       hint="the model garbled a tool call, so it was asked for it again; often? tell it in the prompt "
+                            "to call tools before saying anything")
+        return calls
 
     async def _stream(self, request: LLMRequest, fields: Dict[str, Any]) -> AsyncIterator[Optional[LLMChunk]]:
         """One request's chunks, or a single None when it has to be made again without a refused setting."""
@@ -295,6 +360,7 @@ class OpenAIHTTPLLM(LLMRuntime):
                     raise _status_error(response, self.spec.model)
                 produced = 0
                 calls = _ToolCallParts()
+                last: Optional[LLMChunk] = None  # held until the token count that follows it, when that was asked for
                 async for line in response.aiter_lines():
                     if request.cancel.cancelled:
                         break
@@ -309,8 +375,10 @@ class OpenAIHTTPLLM(LLMRuntime):
                         raise RuntimeFailure(f"{self.spec.model} sent a malformed stream event") from None
                     if event.get("error"):
                         raise RuntimeFailure(f"{self.spec.model} reported an error: {event['error']}")
+                    if last is not None and (event.get("usage") or {}).get("completion_tokens"):
+                        last.usage["written_tokens"] = event["usage"]["completion_tokens"]
                     choices = event.get("choices") or []
-                    if not choices:
+                    if not choices or last is not None:
                         continue
                     choice = choices[0]
                     delta = choice.get("delta") or {}
@@ -320,13 +388,16 @@ class OpenAIHTTPLLM(LLMRuntime):
                     if text:
                         produced += 1
                     if choice.get("finish_reason"):
-                        yield _last_chunk(text, choice["finish_reason"], calls, produced)
+                        last = _last_chunk(text, choice["finish_reason"], calls, produced)
+                        if "stream_options" in fields and not last.tool_calls:
+                            continue
+                        yield last
                         return
                     if text:
                         yield LLMChunk(text=text)
                 if request.cancel.cancelled:
                     raise Cancelled(request.cancel.reason or "cancelled")
-                yield _last_chunk("", "stop", calls, produced)
+                yield last if last is not None else _last_chunk("", "stop", calls, produced)
         except AdapterError:
             raise
         except (httpx.HTTPError, httpx.StreamError) as e:

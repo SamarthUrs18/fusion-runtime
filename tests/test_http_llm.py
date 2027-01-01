@@ -417,3 +417,77 @@ def test_the_warm_up_samples_like_a_call_does():
 
     assert (LLMConfig.model_fields["temperature"].default,
                                                   LLMConfig.model_fields["top_p"].default) == (WARMUP_TEMPERATURE, WARMUP_TOP_P)
+
+
+# ---- a tool call the model garbled -----------------------------------------------------------------
+
+class Garbles(FakeServer):
+    """vLLM with a model that says it will look, then writes a call nobody can read: the server leaves it out."""
+
+    def __init__(self, left_out=5, counts=True, per_piece=1, again="my_order", **kw):
+        super().__init__(words=["Let", " me", " check", "."], **kw)
+        self.left_out, self.counts, self.per_piece, self.again = left_out, counts, per_piece, again
+
+    def handler(self, request):
+        if request.url.path == "/tokenize":
+            text = json.loads(request.content)["prompt"]
+            return httpx.Response(200, json={"count": len(text.split()) + text.count(".")}) if self.counts else httpx.Response(404)
+        if not request.url.path.endswith("/chat/completions") or json.loads(request.content).get("max_tokens") == 1:
+            return super().handler(request)
+        body = json.loads(request.content)
+        self.bodies.append(body)
+        if body.get("tool_choice") == "required":
+            if self.again is None:
+                return httpx.Response(500, json={"error": {"message": "no"}})
+            deltas = [{"tool_calls": [{"index": 0, "id": "c9", "function": {"name": self.again, "arguments": "{}"}}]}]
+            finish, wrote = "tool_calls", 12
+        else:
+            pieces = ["".join(self.words[i:i + self.per_piece]) for i in range(0, len(self.words), self.per_piece)]
+            deltas, finish, wrote = [{"content": piece} for piece in pieces], "stop", len(self.words) + 1 + self.left_out
+        events = [{"choices": [{"delta": d, "finish_reason": None}]} for d in deltas]
+        events.append({"choices": [{"delta": {}, "finish_reason": finish}]})
+        if body.get("stream_options"):
+            events.append({"choices": [], "usage": {"completion_tokens": wrote}})
+        return httpx.Response(200, content="".join(f"data: {json.dumps(e)}\n\n" for e in events) + "data: [DONE]\n\n")
+
+
+async def answer(server, tools=True, **options):
+    from fusion_runtime_core import tool
+
+    @tool
+    def my_order() -> str:
+        """Look up the caller's order."""
+
+    rt = runtime(server, **{"warmup": True, **options})
+    await rt.load()
+    server.bodies.clear()
+    chunks = [c async for c in rt.generate(request(tools=(my_order.spec,) if tools else ()))]
+    await rt.close()
+    assert [bool(c.finish_reason) for c in chunks].count(True) == 1 and chunks[-1].finish_reason
+    return "".join(c.text for c in chunks), [c.name for c in chunks[-1].tool_calls], chunks[-1].finish_reason
+
+
+async def test_a_garbled_tool_call_is_asked_for_again():
+    """1 Jan, a 7B on a pod: "let's check your latest order first", then silence until the caller spoke."""
+    server = Garbles()
+    assert await answer(server) == ("Let me check.", ["my_order"], "tool_calls")
+    first, again = server.bodies
+    assert first["tool_choice"] == "auto" and again["tool_choice"] == "required"
+    assert again["messages"][-1] == {"role": "assistant", "content": "Let me check."}
+
+
+@pytest.mark.parametrize("server", [Garbles(left_out=0), Garbles(left_out=0, per_piece=4), Garbles(counts=False)],
+                         ids=["an ordinary reply", "several tokens in a piece", "a server that doesn't count"])
+async def test_a_reply_that_only_might_have_lost_a_call_is_left_alone(server):
+    assert await answer(server) == ("Let me check.", [], "stop") and len(server.bodies) == 1
+
+
+async def test_when_asking_again_fails_the_reply_stands():
+    assert await answer(Garbles(again=None)) == ("Let me check.", [], "stop")
+
+
+@pytest.mark.parametrize("given", [{"tools": False}, {"warmup": False}])
+async def test_nothing_extra_is_asked_without_tools_or_of_a_hosted_api(given):
+    server = Garbles()
+    await answer(server, **given)
+    assert len(server.bodies) == 1 and "stream_options" not in server.bodies[0]
