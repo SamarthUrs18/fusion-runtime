@@ -267,6 +267,29 @@ begins, so it starts a little later. Values are never logged, only their names. 
 model's instructions, so treat something a stranger typed into a form with care: a tool that changes
 things should check with your system, not with the prompt.
 
+### When a reply fails
+
+A model can be down, or refuse a request because you're over its limit. The caller then hears nothing,
+and silence sounds like a dead line. One line gives the agent something to say:
+
+```python
+agent = Agent(
+    prompt="...",
+    if_reply_fails="Sorry, I didn't catch that. Could you say it again?",
+)
+```
+
+- **The caller says it again**, and the model is asked again. This covers a failed LLM, speech-to-text
+  or text-to-speech request.
+- **It's made when the server starts**, so it can be said even when the voice service is what's down. It
+  can't use `{{variables}}`.
+- **After three failures in a row the call ends**, as it does without this line, but the caller is told
+  first: "I'm sorry, something isn't working right now. Please try again later."
+  `if_replies_keep_failing="..."` changes those words, for example for another language.
+- **If the agent had already said goodbye**, the call ends instead.
+
+Without the line nothing is said, as before. Failures are logged either way (`turn.failed`).
+
 ### Passing a call to a person
 
 ```python

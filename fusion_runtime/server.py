@@ -159,6 +159,8 @@ async def startup():
     # Filled in with the defaults: the sentences without variables are ready for every call, and so is
     # the whole greeting for a caller we know nothing about
     await _prerender_greeting(orchestrator, words_of(agent).fill(greeting_for(agent) or ""))
+    if agent is not None and agent.if_reply_fails:
+        await _prerender_apologies(orchestrator, agent.if_reply_fails, agent.if_replies_keep_failing)
     # Watched from here on: loading models holds the loop for a second or two, before any call can
     # connect, and reporting that on every start (pod test, 13 Oct) read like a fault
     _loop_monitor = LoopMonitor()
@@ -194,6 +196,16 @@ async def _prerender_greeting(pipeline, greeting: Optional[str]) -> None:
         return
     telemetry.emit("greeting.prerendered", stage="tts", duration_ms=(time.monotonic() - started) * 1000,
                    audio_s=round(audio_s, 2))
+
+
+async def _prerender_apologies(pipeline, *sentences: str) -> None:
+    """What's said when a reply fails, made while everything works: it may be the speech service that's down."""
+    try:
+        for words in sentences:
+            await pipeline.prerender(words)
+    except Exception as e:
+        telemetry.emit("apology.prerender_failed", level="warning", stage="tts", error=describe_error(e, "tts"),
+                       hint="it's synthesized when it's needed instead")
 
 
 def _watch_llm_server(pipeline):
@@ -1300,6 +1312,8 @@ async def _voice_session(link: Link, principal: Principal) -> None:
                     # only when there is one, so an orchestrator written before greetings still fits
                     **({"greeting": greeting} if greeting else {}),
                     **({"greeting_interruptible": False} if greeting and not greeting_interruptible else {}),
+                    **({"if_reply_fails": agent.if_reply_fails, "if_replies_keep_failing": agent.if_replies_keep_failing}
+                       if agent is not None and agent.if_reply_fails else {}),
                 )
                 try:
                     reply_bytes_per_s = 2 * orchestrator.config.tts.sample_rate  # 16-bit mono

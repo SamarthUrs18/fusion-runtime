@@ -297,6 +297,8 @@
         this.emit("transcript", msg);
         break;
       case "response":
+        // Said because a reply failed: it's new, also when the caller cut in on the reply before it
+        if (msg.apology) this._discarding = false;
         this.emit("response", msg);
         break;
       case "interrupted":

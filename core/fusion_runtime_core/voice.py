@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any, AsyncIterator, Callable, Dict, List, Mapping, Optional, Sequence, Union
 
 from fusion_runtime_core.brain import BrainLLM
-from fusion_runtime_core.call import Call
+from fusion_runtime_core.call import Call, failure_words
 from fusion_runtime_core.config import EngineSettings
 from fusion_runtime_core.contract.llm import LLMRuntime
 from fusion_runtime_core.contract.stt import STTRuntime, TranscribePace
@@ -100,6 +100,10 @@ class Voice:
     language   the language people speak, for a named stt model, e.g. "en"; None detects it
     greeting   said first in every conversation. {{name}} in it, or in instructions, is a variable
     greeting_interruptible  False: talking over the greeting doesn't stop it
+    if_reply_fails  said when a reply can't be made (the model is down, a limit was hit), such as "Sorry, I
+               didn't catch that. Could you say it again?". None: nothing, only an "error" event
+    if_replies_keep_failing  said before several failures in a row end the conversation; None: in English,
+               that something isn't working. Only with if_reply_fails
     instructions  a system prompt, when the brain wants one; it arrives as the first message
     variables  what {{name}} says when a conversation has none of its own: {"name": "there"}. Its own
                come from Call(info={"name": "Asha"}). {{date}} and {{time}} are always there
@@ -119,7 +123,8 @@ class Voice:
                  settings: Optional[EngineSettings] = None, wait_rules: Optional[Sequence[WaitRule]] = None,
                  turn_detector: Optional[TurnDetector] = None, transcribe_pace: Optional[TranscribePace] = None,
                  models: Any = None, download: bool = True,
-                 variables: Optional[Mapping[str, Any]] = None, timezone: Optional[str] = None) -> None:
+                 variables: Optional[Mapping[str, Any]] = None, timezone: Optional[str] = None,
+                 if_reply_fails: Optional[str] = None, if_replies_keep_failing: Optional[str] = None) -> None:
         self._brain = brain if isinstance(brain, LLMRuntime) else BrainLLM(brain)
         self._models = None
         if isinstance(stt, str) or isinstance(tts, str):
@@ -134,6 +139,7 @@ class Voice:
         self._variables = Variables(variables, timezone)
         self._variables.check(self.greeting or "", "greeting")
         self._variables.check(self.instructions, "instructions")
+        self.if_reply_fails, self.if_replies_keep_failing = failure_words(if_reply_fails, if_replies_keep_failing)
         self._wait_rules, self._turn_detector = check_wait_rules(wait_rules), turn_detector
         self._transcribe_pace = transcribe_pace
         self._download = download
@@ -231,6 +237,11 @@ class Voice:
                 except Exception as e:  # it's only faster: it can still be made when it's said
                     telemetry.emit("greeting.prerender_failed", level="warning", stage="tts",
                                    error=describe_error(e, "tts"))
+            for words in filter(None, (self.if_reply_fails, self.if_replies_keep_failing)):
+                try:
+                    await engine.prerender(words)  # so it can be said when the speech service is what's down
+                except Exception as e:
+                    telemetry.emit("apology.prerender_failed", level="warning", stage="tts", error=describe_error(e, "tts"))
             self.engine = engine
 
     async def _open(self, stage: str, given: Any):
@@ -299,7 +310,8 @@ class Voice:
                         "greeting_interruptible": self.greeting_interruptible}
         pipeline = self.engine.run_pipeline(mic, system_prompt=self._variables.fill(self.instructions, info),
                                             barge_in=barge_in,
-                                            on_event=hear, call=call, **greeting)
+                                            on_event=hear, call=call, if_reply_fails=self.if_reply_fails,
+                                            if_replies_keep_failing=self.if_replies_keep_failing, **greeting)
         reporter = asyncio.create_task(self._report_playing(barge_in, is_playing))
         try:
             async for audio in pipeline:

@@ -34,6 +34,22 @@ from typing import Any, Dict, Iterator, Mapping, Optional
 
 RING_S = 25  # how long a person's phone rings before the caller comes back to the agent
 NOBODY_ANSWERED = "I'm sorry, nobody could take your call just now. Can I take a message?"
+KEEPS_FAILING = "I'm sorry, something isn't working right now. Please try again later."  # with if_reply_fails, before the call ends
+
+
+def failure_words(if_reply_fails: Optional[str], if_replies_keep_failing: Optional[str]) -> tuple:
+    """What an agent says when a reply fails, and when they keep failing: checked, with the default filled in."""
+    given = {"if_reply_fails": if_reply_fails, "if_replies_keep_failing": if_replies_keep_failing}
+    for name, words in given.items():
+        if words is not None and (not isinstance(words, str) or not words.strip()):
+            raise ValueError(f"{name} must be the words to say, or None")
+        if words is not None and re.search(r"{{\s*\w+\s*}}", words):
+            raise ValueError(f"{name} is made once, before any call, so it can't use {{{{variables}}}}")
+    if if_reply_fails is None:
+        if if_replies_keep_failing is not None:
+            raise ValueError("if_replies_keep_failing goes with if_reply_fails: set that one too")
+        return None, None
+    return if_reply_fails.strip(), (if_replies_keep_failing or KEEPS_FAILING).strip()
 
 
 class CantTransfer(RuntimeError):

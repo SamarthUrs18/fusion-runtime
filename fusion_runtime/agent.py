@@ -60,6 +60,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Dict, Mapping, Optional, Sequence, Union
 
+from fusion_runtime_core.call import failure_words
 from fusion_runtime_core.contract import InvalidRequest
 from fusion_runtime_core.contract.turn import check_wait_rules
 from fusion_runtime_core.runtimes.hosted import SERVICES, own_names
@@ -274,6 +275,10 @@ class Agent:
     tools: Sequence[Any] = ()  # functions the model can call; plain functions become tools
     greeting: Optional[str] = None  # said when a caller connects, before they speak; None = wait for them
     greeting_interruptible: bool = True  # False: always heard in full ("this call may be recorded")
+    # Said when a reply can't be made (the model is down, a limit was hit), such as "Sorry, I didn't catch
+    # that. Could you say it again?". None: the caller hears nothing. Made when the server starts.
+    if_reply_fails: Optional[str] = None
+    if_replies_keep_failing: Optional[str] = None  # said before several failures end the call; None: in English
     profile: str = "development"  # the defaults everything above is applied to: development (laptops), production (GPU)
     # An agent you already have, answering in place of prompt + llm: a compiled LangGraph graph,
     # LangGraphBrain(graph, ...), or a function (see fusion_runtime_core.brain). It brings its own
@@ -299,6 +304,14 @@ class Agent:
                 raise AgentError(f"greeting is {len(self.greeting)} characters; keep it under {MAX_GREETING_CHARS}, "
                                  "a sentence or two: callers wait through all of it before they can talk")
             self.greeting = self.greeting.strip()
+        try:
+            self.if_reply_fails, self.if_replies_keep_failing = failure_words(self.if_reply_fails, self.if_replies_keep_failing)
+        except ValueError as e:
+            raise AgentError(str(e)) from None
+        for name in ("if_reply_fails", "if_replies_keep_failing"):
+            words = getattr(self, name) or ""
+            if len(words) > MAX_GREETING_CHARS:
+                raise AgentError(f"{name} is {len(words)} characters; keep it under {MAX_GREETING_CHARS}, a sentence or two")
         try:
             self.words = Variables(self.variables, self.timezone)
             self.words.check(self.prompt, "prompt")
@@ -480,6 +493,7 @@ class Agent:
             "language": self.language,
             "tools": [t.name for t in self.tools] or None,
             "greeting_chars": len(self.greeting) if self.greeting else None,
+            "if_reply_fails": "said" if self.if_reply_fails else None,
             "variables": sorted(self.words.defaults) or None,
             "phone": [provider.name for provider in self.phone] or None,
             "profile": self.profile,

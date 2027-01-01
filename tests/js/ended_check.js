@@ -5,6 +5,8 @@
  *
  * The server says the agent ended the conversation, then closes the socket. Prints what a page is
  * told, and the same for a socket that closes with no word from the agent.
+ * Then whether audio plays after the user cut in: on a late piece of that reply, and on what the
+ * agent says because a reply failed.
  */
 const fs = require("fs");
 
@@ -33,6 +35,16 @@ async function conversation(messages) {
   return told;
 }
 
+function plays(message) {
+  const session = global.FusionRuntime.connect({ url: "ws://localhost:8000/v1/voice/ws" });
+  session.flush = () => {};
+  session._onServerMessage({ type: "interrupted" });
+  session._onServerMessage(message);
+  return !session._discarding;
+}
+
 (async () => {
-  console.log(JSON.stringify([await conversation([{ type: "ended" }]), await conversation([])]));
+  const response = { type: "response", text: "Sorry?", is_final: true };
+  console.log(JSON.stringify([await conversation([{ type: "ended" }]), await conversation([]),
+                              plays(response), plays({ ...response, apology: true })]));
 })();

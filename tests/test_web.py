@@ -91,9 +91,10 @@ def test_a_page_is_told_when_the_agent_ended_the_conversation():
         pytest.skip("node isn't installed, so the browser client can't be run here")
     output = subprocess.run([node, str(ROOT / "tests/js/ended_check.js"), str(web.CLIENT_FILE)],
                             capture_output=True, text=True, timeout=60, check=True)
-    by_the_agent, by_the_network = json.loads(output.stdout)
+    by_the_agent, by_the_network, late_audio_plays, apology_plays = json.loads(output.stdout)
     assert by_the_agent == ["ended", "closed: the agent ended the conversation"]
     assert by_the_network == ["closed: code 1000"]
+    assert apology_plays and not late_audio_plays  # after the user cut in
 
 
 # ---- the audio thread, run outside a browser (needs node; skipped where it isn't) ----

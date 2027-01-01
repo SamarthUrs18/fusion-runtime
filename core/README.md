@@ -212,6 +212,13 @@ failed request is tried again first), or the reply can't be made into speech, th
 engine keeps listening: the user can just ask again. After `TurnSettings.max_failed_turns` (3)
 failures in a row, run_pipeline raises the last one.
 
+The user hears nothing of that unless you give `Voice` (or `run_pipeline`) something to say:
+`if_reply_fails="Sorry, I didn't catch that. Could you say it again?"`. `Voice` makes it when it loads, so
+it can be said with the speech service down; with a `VoiceEngine`, call `await engine.prerender(text)`. It
+comes as a `{"type": "response", "apology": true}` event. Before too many failures end the conversation,
+`if_replies_keep_failing` is said (there's a default, in English). If the agent had already ended the
+conversation, it ends instead.
+
 **Logs** go to stderr, one line per event, without what was said. `FUSION_LOG_FORMAT=off` turns them off
 (`json` is for a log collector), `FUSION_LOG_LEVEL=warning` keeps only problems, and
 `FUSION_LOG_CONTENT=1` adds the words. Set them before the first conversation.

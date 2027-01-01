@@ -14,7 +14,7 @@ from collections import deque
 from concurrent.futures import ThreadPoolExecutor
 from typing import AsyncIterator, Dict, List, Optional, Sequence, Tuple
 
-from fusion_runtime_core.call import Call
+from fusion_runtime_core.call import KEEPS_FAILING, Call
 from fusion_runtime_core.config import EngineSettings
 from fusion_runtime_core.contract import (
     Cancelled,
@@ -221,6 +221,8 @@ class VoiceEngine:
         greeting: Optional[str] = None,
         greeting_interruptible: bool = True,
         call: Optional[Call] = None,
+        if_reply_fails: Optional[str] = None,
+        if_replies_keep_failing: Optional[str] = None,
     ) -> AsyncIterator[bytes]:
         """
         Main pipeline: Audio → STT → LLM → TTS → Audio
@@ -234,6 +236,12 @@ class VoiceEngine:
 
         call — who is calling, for tools and the brain (fusion_runtime_core.call); one is made if not
         given. `call.end()` ends the conversation, once what the agent is saying has been heard.
+
+        if_reply_fails — said when a turn fails, so the caller isn't left in silence: "Sorry, I didn't
+        catch that. Could you say it again?". prerender() it, and it can be said with the speech
+        service down. When the agent had already said goodbye, the call ends instead. None: say nothing.
+        if_replies_keep_failing — said, in full, before too many failures in a row end the
+        conversation (fusion_runtime_core.call.KEEPS_FAILING if not given; only with if_reply_fails).
 
         audio_stream — the microphone: 16-bit mono PCM at the configured sample_rate (16 kHz
         by default; anything else is resampled to 16 kHz).
@@ -256,7 +264,8 @@ class VoiceEngine:
             model raised, or the caller's words couldn't be transcribed or the reply said): the
             rest of its answer isn't said, and the conversation keeps listening. After
             `max_failed_turns` failures in a row (TurnSettings, 3 by default) run_pipeline
-            raises the last one instead, with the failed turn's id as `fusion_turn_id`
+            raises the last one instead, with the failed turn's id as `fusion_turn_id`.
+            `if_reply_fails`, when it's said, comes as {"type": "response", "apology": True, ...}
           {"type": "ended"} — the agent ended the call (`call.end()`), its last words have been
             heard, and run_pipeline is about to finish
           {"type": "turn.trace", "turn_id": ..., "summary": {...}, "timeline": [...]}
@@ -317,6 +326,7 @@ class VoiceEngine:
             llm_stream = self._llm_stage(
                 stt_stream, system_prompt, emit, turn_state, stt_reset, barge_in, trace, tools=tools,
                 greeting=greeting, greeting_interruptible=greeting_interruptible, call=call,
+                if_reply_fails=if_reply_fails, if_replies_keep_failing=if_replies_keep_failing,
             )
 
             # Stage 3: TTS Streaming (consumes LLM tokens)
@@ -868,6 +878,8 @@ class VoiceEngine:
         greeting: Optional[str] = None,
         greeting_interruptible: bool = True,
         call: Optional[Call] = None,
+        if_reply_fails: Optional[str] = None,
+        if_replies_keep_failing: Optional[str] = None,
     ) -> AsyncIterator[str]:
         """LLM streaming, gated by real (forward-measured) silence rather
         than reacting only when new STT text happens to arrive.
@@ -926,6 +938,9 @@ class VoiceEngine:
         last_turn_speech_end: Optional[float] = None  # when the caller stopped speaking in that turn
         last_turn_wait_s = 0.0  # how much of their pause after it had passed when the turn ended
         failed_turns = 0  # in a row: one failed turn doesn't end the conversation, a run of them does
+        just_failed = False  # a turn failed, and the caller hasn't been told (see after_failure)
+        giving_up: Optional[Exception] = None  # the failure that ends the conversation, once that's been said
+        said_goodbye = False  # the agent's last reply ended the call, but the caller spoke, so it went on
         # The last reply recorded whole, with its audio record: if the user cuts in while it's still
         # playing, the history keeps only what they heard of it (revised when the next turn starts)
         recorded_reply = None
@@ -1611,6 +1626,8 @@ class VoiceEngine:
         def call_goes_on() -> None:
             """They spoke over the agent's last words, or as they ended: they have more to say, so it
             doesn't hang up."""
+            nonlocal said_goodbye
+            said_goodbye = call.transferring_to is None
             call._go_on()
             if trace is not None:
                 trace.event("call.goes_on", stage="turn",
@@ -1623,13 +1640,16 @@ class VoiceEngine:
                 if barge_in.fired_at is not None and barge_in.fired_at >= call._asked_at:
                     return False
                 over = (barge_in.reply.plays_until or 0.0) if not barge_in.fired else 0.0
-                late_s = time.monotonic() - over - PLAYED_MARGIN_S
-                # A client that says it's still playing is believed, for a while: it may have gone silent
-                if late_s >= 0 and (not barge_in.playing or late_s >= STILL_PLAYING_LIMIT_S):
+                if has_played(over):
                     # Only after last words: an app that ends a call while nothing is being said means now
                     return over <= call._asked_at or not await began_to_speak()
                 await asyncio.sleep(0.02)
             return True
+
+        def has_played(until: float) -> bool:
+            late_s = time.monotonic() - until - PLAYED_MARGIN_S
+            # A client that says it's still playing is believed, for a while: it may have gone silent
+            return late_s >= 0 and (not barge_in.playing or late_s >= STILL_PLAYING_LIMIT_S)
 
         async def began_to_speak() -> bool:
             """Someone is speaking just as the agent's last words end, too late to have talked over them
@@ -1656,16 +1676,18 @@ class VoiceEngine:
             first_token = True
             response_buffer = ""
 
-        def turn_failed(e: Exception, unheard: bool = False) -> None:
+        def turn_failed(e: Exception, unheard: bool = False, asked: bool = True) -> None:
             """One failed turn (the brain, or a speech request): report it and keep listening. Its
             words aren't carried into the next turn: the user just asks again. Tools that already
             ran are kept, with the words that asked for them (process_turn stores them).
             `unheard`: the caller's words couldn't be transcribed, so the turn is still the one listened to.
+            `asked`: False for the greeting, which answers nobody, so there's nothing to ask them to repeat.
 
             The last of `max_failed_turns` in a row ends the conversation instead: the turn is
             still recorded as failed, and the exception carries its turn id (`fusion_turn_id`) for
-            whoever reports the end, since the error is raised here rather than emitted."""
-            nonlocal failed_turns
+            whoever reports the end, since the error is raised here rather than emitted. With
+            `if_reply_fails`, the caller is told first (after_failure), and it's raised after that."""
+            nonlocal failed_turns, just_failed, giving_up
             failed_turns += 1
             limit = getattr(turn_config, "max_failed_turns", 3)
             ends_conversation = bool(limit) and failed_turns >= limit
@@ -1686,7 +1708,11 @@ class VoiceEngine:
             if ends_conversation:
                 with contextlib.suppress(Exception):
                     e.fusion_turn_id = turn_id
-                raise e  # a run of failures: the agent can't answer
+                if not if_reply_fails:
+                    raise e  # a run of failures: the agent can't answer
+                giving_up = e
+                return
+            just_failed = asked and bool(if_reply_fails)
             if emit:
                 emit({"type": "error", "turn_id": turn_id, "conversation_continues": True, **info.for_client()})
 
@@ -1697,6 +1723,45 @@ class VoiceEngine:
                 stt_reset.set()
             turn_failed(e, unheard=True)
             start_next_turn()
+
+        async def after_failure() -> AsyncIterator[str]:
+            """Tell the caller a reply failed: silence sounds like a dead line (1 Jan: a hosted model
+            refused a request for its daily limit, and the caller waited 16 s and hung up)."""
+            nonlocal just_failed, last_bot_text
+            just_failed = False
+            if giving_up is None:
+                if await began_to_speak():
+                    return  # they've gone on speaking: that's answered next
+                if said_goodbye:
+                    if trace is not None:
+                        trace.event("call.ends_after_failure", stage="turn",
+                                    hint="the agent had already said goodbye, and the reply to what came after it failed")
+                    call.end()
+                    return
+            text = (if_reply_fails if giving_up is None else if_replies_keep_failing or KEEPS_FAILING).strip()
+            revise_cut_off_reply()  # settle what was heard of the last reply before recording this
+            last_bot_text = text
+            if barge_in is not None:
+                before = None if barge_in.fired else barge_in.reply.plays_until  # a part of the reply may still be playing
+                barge_in.mark_speaking()
+                barge_in.reply.plays_until = before
+                if giving_up is not None:
+                    barge_in.protect()  # the call is over either way, so they hear why
+            if trace is not None:
+                trace.event("apology.spoken", stage="tts", ends_call=giving_up is not None, **telemetry.content(text, "reply"))
+            if emit:
+                emit({"type": "response", "text": text, "is_final": True, "apology": True})
+            for sentence in _sentences(text):
+                if barge_in is not None and barge_in.interrupted.is_set():
+                    yield REPLY_CUT_OFF
+                    break
+                yield sentence
+            else:
+                yield END_OF_REPLY
+            if barge_in is not None:
+                barge_in.mark_idle()
+                if barge_in.reply.failed is not None and trace is not None:  # not ready-made, and speech is down too
+                    trace.event("apology.failed", level="warning", stage="tts", error=describe_error(barge_in.reply.failed, "tts"))
 
         async def speak_greeting(text: str) -> AsyncIterator[str]:
             """The agent's first words, before the caller says anything.
@@ -1729,7 +1794,7 @@ class VoiceEngine:
                 barge_in.mark_idle()
                 if barge_in.reply.failed is not None:
                     conversation.greeting = barge_in.reply.heard(math.inf)  # the brain knows what was said
-                    turn_failed(barge_in.reply.failed)
+                    turn_failed(barge_in.reply.failed, asked=False)
 
         min_speech_ms = getattr(getattr(self.config, "vad", None), "min_speech_ms", 0) or 0
 
@@ -1818,7 +1883,8 @@ class VoiceEngine:
                     stt_reset.set()
                 start_next_turn()
                 return
-            nonlocal failed_turns
+            nonlocal failed_turns, said_goodbye
+            after_goodbye, said_goodbye = said_goodbye, False
             try:
                 async with contextlib.aclosing(process_turn(candidate)) as tokens:  # closed on hang-up too
                     async for token in tokens:
@@ -1826,11 +1892,13 @@ class VoiceEngine:
             except Cancelled:
                 # The request was stopped (the user cut in): an interrupted turn, not a failed one.
                 turn_cleared()
+                said_goodbye = after_goodbye
                 if call.ending:
                     call_goes_on()
                 yield REPLY_CUT_OFF
                 return
             except Exception as e:
+                said_goodbye = after_goodbye
                 turn_failed(e)
                 yield REPLY_CUT_OFF  # nothing half-said is left to be spoken
                 return
@@ -1847,6 +1915,16 @@ class VoiceEngine:
                     async for token in tokens:
                         yield token
             while True:
+                if just_failed or giving_up is not None:
+                    async with contextlib.aclosing(after_failure()) as tokens:
+                        async for token in tokens:
+                            yield token
+                    if giving_up is not None:
+                        while (barge_in is not None and not accumulate_task.done()
+                               and not has_played(barge_in.reply.plays_until or 0.0)):
+                            await asyncio.sleep(0.02)
+                        raise giving_up
+                    continue
                 if call.ending:
                     if not await last_words_heard():
                         call_goes_on()
@@ -1918,6 +1996,8 @@ class VoiceEngine:
                     async with contextlib.aclosing(maybe_process_turn(transcript)) as tokens:  # closed on hang-up too
                         async for token in tokens:
                             yield token
+                if giving_up is not None:
+                    raise giving_up  # they've left, so there's nobody to tell
                 return
         finally:
             accumulate_task.cancel()

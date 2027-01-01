@@ -232,6 +232,8 @@ class VoiceChatClient:
         elif mtype == "response":
             # One "response" event arrives per LLM token; print only the
             # finished reply, so it doesn't fight the mic bar for the line.
+            if msg.get("apology"):  # said because a reply failed: new, also after one you cut off
+                self.replies.on_new_turn()
             if msg.get("is_final"):
                 cut = " (cut off — you interrupted)" if msg.get("interrupted") else ""
                 print(f"\n🤖 Bot: {msg['text']}{cut}")

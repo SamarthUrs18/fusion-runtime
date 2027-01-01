@@ -158,7 +158,7 @@
 
   session.on("response", function (msg) {
     // One message per token: keep updating the same line instead of adding one each time.
-    if (!replyLine) replyLine = line("agent", "Agent", "");
+    if (!replyLine || msg.apology) replyLine = line("agent", "Agent", "");
     replyLine.querySelector(".text").textContent =
       msg.text + (msg.is_final && msg.interrupted ? " — (cut off, you interrupted)" : "");
   });
