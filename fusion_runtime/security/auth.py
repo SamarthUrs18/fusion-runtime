@@ -189,9 +189,22 @@ class RedactQueryStrings(logging.Filter):
         return True
 
 
+class HideMetricsRequests(logging.Filter):
+    """Keeps the monitoring tool's visits out of the access log: Prometheus asks for /metrics every few
+    seconds, day and night, and those lines buried the ones about calls. One that fails still shows."""
+
+    def filter(self, record: logging.LogRecord) -> bool:
+        args = record.args
+        if not isinstance(args, tuple) or len(args) != 5:  # uvicorn's: client, method, path, HTTP version, status
+            return True
+        _, method, path, _, status = args
+        return not (method == "GET" and str(path).partition("?")[0] == "/metrics" and status == 200)
+
+
 def scrub_access_logs() -> None:
     for name in ("uvicorn.access", "uvicorn.error"):
         logging.getLogger(name).addFilter(RedactQueryStrings())
+    logging.getLogger("uvicorn.access").addFilter(HideMetricsRequests())
 
 
 PROXY_HEADERS = ("forwarded", "x-forwarded-for", "x-real-ip", "x-forwarded-host")

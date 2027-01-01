@@ -695,3 +695,22 @@ def test_the_client_keeps_the_next_token():
     source = (Path(__file__).resolve().parents[1] / "fusion_runtime/web/fusion-runtime.js").read_text()
     assert "if (msg.next_token) this.token = msg.next_token;" in source
     assert "socketUrl(self.options, self.token)" in source
+
+
+@pytest.mark.parametrize("method, path, status, shown", [
+    ("GET", "/metrics", 200, False),
+    ("GET", "/metrics?x=1", 200, False),
+    ("GET", "/metrics", 401, True),  # the monitoring tool has the wrong key: worth seeing
+    ("GET", "/metrics", 500, True),
+    ("GET", "/health", 200, True),
+    ("POST", "/v1/sessions", 200, True),
+])
+def test_only_metrics_requests_that_worked_are_left_out_of_the_log(method, path, status, shown):
+    import logging
+
+    from fusion_runtime.security.auth import HideMetricsRequests
+
+    record = logging.LogRecord("uvicorn.access", logging.INFO, "", 0, '%s - "%s %s HTTP/%s" %d',
+                               ("127.0.0.1:1", method, path, "1.1", status), None)
+    assert HideMetricsRequests().filter(record) is shown
+    assert HideMetricsRequests().filter(logging.LogRecord("uvicorn.access", logging.INFO, "", 0, "started", (), None))
