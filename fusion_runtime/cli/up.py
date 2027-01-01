@@ -322,14 +322,16 @@ def up(
             llm_where = {"llm_server": launch.engine.display, "llm_url": launch.base_url, "llm_started_here": True}
         elif llm.runtime == "brain":
             llm_where = {"llm_brain": True}
-        elif llm.api_base or llm.provider.value == "openai":
-            llm_where = {"llm_url": llm.api_base or "https://api.openai.com/v1"}
+        elif llm_url := _endpoint("llm", llm):
+            llm_where = {"llm_url": llm_url}
         else:
             llm_where = {"llm_in_process": True}
         _json_event("frun.up", level=log_level.value, agent=short_path(agent_file) if agent_file else None,
                     profile=None if agent_file else config.value, url=f"http://{host}:{port}", public_url=public,
-                    llm=launch.model_name if launch is not None else llm.model, **llm_where,
+                    llm=launch.model_name if launch is not None else llm.model if llm.runtime == "brain"
+                    else _model_name("llm", llm), **llm_where,
                     speech_services={stage: service.display for stage, service, _ in hosted} or None,
+                    calls_go_to=_goes_to(profile, launch) or None,
                     llm_notes=list(launch.notes) if launch is not None and launch.notes else None,
                     turn_detector=turns.runtime or "silence", silence_ms=turns.min_silence_ms,
                     interrupt_after_ms=turns.barge_in_min_speech_ms, auth=auth_state, log_content=log_content)
@@ -347,17 +349,17 @@ def up(
                 typer.echo(f"  ({note})")
         elif llm.runtime == "brain":
             typer.echo(f"Brain: {llm.model}, the agent's own (it picks its model, tools and memory)")
-        elif llm.api_base or llm.provider.value == "openai":
-            typer.echo(f"LLM: {llm.model} at {llm.api_base or 'https://api.openai.com/v1'}"
+        elif llm_url := _endpoint("llm", llm):
+            typer.echo(f"LLM: {_model_name('llm', llm)} at {llm_url}"
                        + (f" (key from ${llm.api_key_env})" if llm.api_key_env else ""))
-        if hosted:
-            typer.echo(f"Speech: {_what_leaves(hosted)}")
+        if goes_to := _goes_to(profile, launch):
+            typer.echo(f"Leaves this machine: {_what_leaves(goes_to)}")
         typer.echo(f"Auth: {auth_state}")
         if public:
-            typer.echo(f"Loading models. Once it says 'Models ready', get a browser link for {public} with\n"
+            typer.echo(f"Loading models. Once it says 'server.ready', get a browser link for {public} with\n"
                        f"  {_link_command(port, public)}\n  (or run `{talk_hint}` on this machine).\n")
         else:
-            typer.echo(f"Loading models. Once it says 'Models ready', open http://{browser_host}:{port} in a browser "
+            typer.echo(f"Loading models. Once it says 'server.ready', open http://{browser_host}:{port} in a browser "
                        f"and click Talk\n  (or run `{talk_hint}` in another terminal).\n")
 
     if log_content:
@@ -515,10 +517,38 @@ def _hosted_speech(profile) -> list:
     return found
 
 
-def _what_leaves(hosted) -> str:
-    """"callers' audio goes to Deepgram, the agent's words go to ElevenLabs"."""
-    what = {"stt": "callers' audio goes", "tts": "the agent's words go"}
-    return ", ".join(f"{what[stage]} to {service.display}" for stage, service, _ in hosted)
+def _endpoint(stage: str, stage_config) -> Optional[str]:
+    """The address a stage's model is asked at, or None when it runs in this process (or at a hosted
+    speech service, see _hosted_speech). An agent file can give it as the model, as `url`, or as a server's default."""
+    try:
+        from fusion_runtime.resolver import resolve_stage_config
+
+        spec = resolve_stage_config(stage, stage_config).spec
+        return spec.model if spec.runtime == "openai_http" else None
+    except Exception:  # the server reports what's wrong with it; a model in this process that isn't downloaded, say
+        given = (getattr(stage_config, "api_base", None), stage_config.options.get("url"), stage_config.model)
+        return next((url for url in given if str(url or "").startswith(("http://", "https://"))), None)
+
+
+def _goes_to(profile, launch=None) -> dict:
+    """Who outside this machine gets a part of every call: {"stt": "Sarvam", "llm": "api.groq.com"}."""
+    from fusion_runtime.llm_server import _is_local
+
+    places = {stage: service.display for stage, service, _ in _hosted_speech(profile)}
+    for stage in ("stt", "llm", "tts"):
+        if stage in places or (stage == "llm" and (launch is not None or profile.llm.runtime == "brain")):
+            continue
+        host = urlsplit(_endpoint(stage, getattr(profile, stage)) or "").hostname
+        if host and not _is_local(host):
+            places[stage] = host
+    return places
+
+
+def _what_leaves(goes_to: dict) -> str:
+    """"callers' audio goes to Deepgram, the conversation goes to api.groq.com as text"."""
+    said = {"stt": "callers' audio goes to {}", "llm": "the conversation goes to {} as text",
+            "tts": "the agent's words go to {}"}
+    return ", ".join(words.format(goes_to[stage]) for stage, words in said.items() if stage in goes_to)
 
 
 def _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state, browser_host, port, talk_hint,
@@ -533,15 +563,17 @@ def _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state,
         model = f"{launch.model_name} on {launch.engine.display} · starting it now"
     elif llm.runtime == "brain":
         model = f"{llm.model} · the agent's own brain"
-    elif llm.api_base or llm.provider.value == "openai":
-        model = f"{llm.model} at {llm.api_base or 'https://api.openai.com/v1'}"
+    elif llm_url := _endpoint("llm", llm):
+        model = f"{_model_name('llm', llm)} at {llm_url}"
     else:
         model = f"{_model_name('llm', llm)} · in this process"
     device = {"cuda": "on the GPU", "cpu": "on the CPU"}.get(getattr(profile.stt, "device", ""), "on the GPU if there is one")
-    hosted = _hosted_speech(profile)
-    services = {stage: service.display for stage, service, _ in hosted}
-    speech = [f"{_model_name(stage, getattr(profile, stage))}" + (f" by {services[stage]}" if stage in services else "")
-              for stage in ("stt", "tts")] + ([] if len(services) == 2 else [device])
+    elsewhere = {stage: f" by {service.display}" for stage, service, _ in _hosted_speech(profile)}
+    for stage in ("stt", "tts"):
+        if url := _endpoint(stage, getattr(profile, stage)):
+            elsewhere[stage] = f" at {url}"
+    speech = [_model_name(stage, getattr(profile, stage)) + elsewhere.get(stage, "")
+              for stage in ("stt", "tts")] + ([] if len(elsewhere) == 2 else [device])
     turns = profile.turn_detection
     rows = [
         ("agent", agent),
@@ -555,9 +587,9 @@ def _banner_rows(profile, llm, launch, agent_file, greeting, config, auth_state,
                  else f"http://{browser_host}:{port} in a browser · or: {talk_hint}"),
     ]
     notes = list(launch.notes) if launch is not None else []
-    if hosted:
-        notes.append(_what_leaves(hosted))
-    notes.append("loading models; the link works once the log says 'Models ready'")
+    if goes_to := _goes_to(profile, launch):
+        notes.append(_what_leaves(goes_to))
+    notes.append("loading models; the link works once the log says 'server.ready'")
     return rows, notes
 
 
@@ -573,4 +605,4 @@ def _model_name(stage: str, stage_config) -> str:
 
 
 def _runs_in_process(llm) -> bool:
-    return llm.runtime in (None, "llama_cpp") and llm.provider.value == "llama_cpp" and not llm.api_base
+    return llm.runtime in (None, "llama_cpp") and llm.provider.value == "llama_cpp" and _endpoint("llm", llm) is None

@@ -572,7 +572,7 @@ have working defaults — see the docs.
 
 With models on your own machine, nothing of a call does. A model you name by URL or by service gets its
 part of every call: speech-to-text the caller's voice, the LLM the conversation, text-to-speech the
-agent's words. `frun up` says so for Deepgram, ElevenLabs and Sarvam as it starts. Check what each keeps:
+agent's words. `frun up` says who gets what as it starts. Check what each keeps:
 `STT("deepgram:nova-3", mip_opt_out=True)` keeps your audio out of Deepgram's model training.
 
 onnxruntime, which runs Kokoro and voice detection, has Microsoft usage telemetry built in; fusion
