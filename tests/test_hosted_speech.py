@@ -476,7 +476,7 @@ async def test_a_bad_voice_key_is_said_at_load(make, header, monkeypatch):
 @VOICES
 async def test_refusals_say_what_went_wrong(make, header):
     for refuse, error, words in [((429, {"error": {"message": "slow down"}}), RateLimited, "slow down"),
-                                 ((402, {"error": {"message": "no credits"}}), RuntimeFailure, "run out"),
+                                 ((402, {"error": {"message": "no credits"}}), RuntimeFailure, "credits or plan.*no credits"),
                                  ((400, {"error": {"message": "bad speaker"}}), InvalidRequest, "bad speaker")]:
         rt = make(FakeVoice(header, refuse=refuse))
         await rt.load()

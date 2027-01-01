@@ -307,7 +307,7 @@ def refusal(display: str, status: int, detail: str, key_env: str) -> AdapterErro
     """A service's HTTP refusal as one of fusion's errors."""
     lowered = detail.lower()
     if status == 402 or "quota" in lowered or "credit" in lowered:
-        return RuntimeFailure(f"the {display} account has run out ({status}): {detail}")
+        return RuntimeFailure(f"{display} refused this for the account's credits or plan ({status}): {detail}")
     if status in (401, 403):
         return AuthFailed(f"{display} rejected the API key in {key_env} ({status}): {detail}")
     if status == 429:
