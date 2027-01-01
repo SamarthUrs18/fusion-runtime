@@ -909,7 +909,7 @@ class VoiceEngine:
             call = Call()
             call._start(trace.session_id if trace is not None else None)
         if call._earlier is not None:
-            conversation.carry_on(call._earlier)
+            conversation.carry_on(call._earlier, greeting)
         call._conversation = conversation
         llm_scheduler = self.scheduler("llm")
         tool_specs = tuple(t.spec for t in tools)

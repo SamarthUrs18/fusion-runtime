@@ -25,7 +25,7 @@ async def test_the_caller_is_put_through_once_the_agent_has_said_so():
     said, events = await run_engine(llm, SPEECH, tools=[transfer_to(DESK, ring_s=20)], call=call)
     assert said == ["Connecting you now."] and events[-1]["type"] == "ended"
     assert call.ended and call.transferring_to.to == DESK and call.transferring_to.ring_s == 20
-    assert "say you're connecting them" in llm.requests[1].messages[-1].content
+    assert "once you have told them so" in llm.requests[1].messages[-1].content
     assert DESK not in str(llm.requests), "the model is never told the number"
 
 
@@ -73,8 +73,21 @@ async def test_back_from_a_transfer_nobody_answered_the_agent_remembers_the_call
     assert said == [NOBODY_ANSWERED, "Noted. Goodbye!"]
     assert (again.caller, again.info, again.can_transfer) == ("+15550100001", {"plan": "gold"}, True)
     messages = llm.requests[0].messages
-    assert "nobody answered" in messages[0].content and NOBODY_ANSWERED in messages[0].content
-    assert [m.role for m in messages[1:]] == ["user", "assistant", "tool", "user"]
+    assert "nobody answered" in messages[0].content
+    # The transfer isn't shown: seeing it, a 7B rang the person again when the caller said "Okay." (1 Jan)
+    assert [(m.role, m.content) for m in messages[2:3]] == [("assistant", NOBODY_ANSWERED)] and not messages[2].tool_calls
+    assert [m.role for m in messages[1:]] == ["user", "assistant", "user"]
+
+
+async def test_after_nobody_answered_it_rings_again_only_when_the_model_insists():
+    first = Call(via="twilio", can_transfer=True)
+    await run_engine(Scripted(["Connecting you now.", "transfer_call"]), SPEECH, tools=[transfer_to(DESK)], call=first)
+    again = first._back_to_the_agent()
+    llm = Scripted(["", "transfer_call"], ["What's the message?"], ["", "transfer_call"], ["Trying them again."])
+    said, _ = await run_engine(llm, 1.0, SPEECH, 1.5, SPEECH, tools=[transfer_to(DESK)], call=again, greeting=NOBODY_ANSWERED)
+    assert said == [NOBODY_ANSWERED, "What's the message?", "Trying them again."]
+    assert llm.requests[1].messages[-1].content.startswith("Not done: nobody answered")
+    assert again.ended and again.transferring_to.to == DESK
 
 
 def test_only_a_real_number_is_taken():
@@ -94,4 +107,5 @@ def test_several_people_to_transfer_to():
     sales, billing = as_tools([transfer_to(DESK, to="sales", when="they want to buy"),
                                transfer_to("+15550100300", to="Billing team")])
     assert (sales.name, billing.name) == ("transfer_to_sales", "transfer_to_billing_team")
+    assert "saying it does nothing" in sales.description  # without it Qwen 7B said so and didn't do it (1 Jan)
     assert "they want to buy" in sales.description and sales.parameters.get("properties", {}) == {}

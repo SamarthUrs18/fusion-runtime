@@ -44,7 +44,8 @@ async def order_status(order_id: str) -> dict:
 
 @tool(timeout_s=5)
 def change_delivery(order_id: str, when: Literal["morning", "afternoon", "evening"]) -> str:
-    """Move an order's delivery to a different time of day.
+    """Move an order's delivery to a different time of day. Only when the caller has asked for it to be
+    moved, and said when.
 
     Args:
         order_id: The order number.

@@ -103,6 +103,7 @@ class Call:
         self._transfer: Optional[Transfer] = None
         self._conversation: Any = None  # what was said, kept by the engine
         self._earlier: Any = None  # and what was said before a transfer nobody answered
+        self._told_nobody_answers = False  # after one: the model has been told not to ring again unless asked to
         self._asked_at: Optional[float] = None  # time.monotonic() end() was called
         self._ended = False
         self._loop: Optional[asyncio.AbstractEventLoop] = None

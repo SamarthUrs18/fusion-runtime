@@ -145,7 +145,8 @@ Put the key in `.env`. The services' own setting names work (`voice_id`, `speake
 while the caller talks and each second of speech is sent, and paid for, once; silence isn't sent. If
 the connection drops mid-sentence, fusion reconnects and sends that turn again. With a service, the
 call leaves your server: see [What leaves your server](#what-leaves-your-server). These adapters
-follow the services' documentation and are tested against stand-ins for them, not yet on real calls.
+follow the services' documentation. ElevenLabs and Sarvam are tested with the real services, Deepgram
+against a stand-in so far, and none of them on a phone line yet.
 
 Settings are checked against the runtime that runs the model, so a misspelt one fails at startup
 with the name it probably meant instead of being ignored. For llama.cpp that includes
@@ -188,6 +189,12 @@ caller hears silence until they speak. One sentence in the prompt stopped it for
 from real calls (from 1–3 in 20 to 20 in 20): *"Never say you are checking or looking something up
 without calling the tool in that same reply: call it, then answer with what it returns."*
 
+Or they write a call nobody can read, which the server leaves out: the same silence. On vLLM fusion
+notices that more was written than was sent, and asks for the call again (`llm.tool_call_recovered`).
+And now and then a small model changes something nobody asked for. In the description of a tool that
+changes things, say when it may be used: *"Only when the caller has asked for it to be moved, and said
+when."*
+
 Tools need an LLM server that can call them — vLLM or SGLang (`frun up` starts them with tool
 calling on), llama-server (`--jinja`) or a hosted API. The in-process
 llama.cpp runtime can't, and `frun up` says so at startup. A runnable version is
@@ -207,7 +214,7 @@ async def my_orders(call: Call) -> list:
     return await shop.orders(phone=call.caller)      # None if the number is withheld, or in a browser
 
 agent = Agent(
-    prompt="... When the caller says goodbye, say a short goodbye and call hang_up.",
+    prompt="... When the caller says goodbye, call hang_up.",
     tools=[my_orders, hang_up],
 )
 ```
@@ -311,7 +318,10 @@ own, or an agent you already have, it's `call.transfer("+15550100200")`.
 - **You pay Twilio for the second leg**, from fusion's side of the call until the two hang up.
 - **Several fusion servers behind one number** must get all of a call's requests on the same server.
 
-It's tested against a simulated Twilio, not yet on a real call.
+After nobody answers, asking for a person again rings only if the caller insists: first they're asked
+for their message. Talking over "I'm connecting you" takes the transfer back, as it does a goodbye.
+
+Tested on real Twilio calls to a phone in India (1 January 2027), answered and not.
 
 ### Answering from your own documents
 

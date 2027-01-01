@@ -370,8 +370,10 @@ def _as_text(value: Any) -> str:
 @tool
 async def hang_up(call: Call) -> str:
     """End the call. Use it only when the caller has said goodbye, or has confirmed there is nothing else
-    they need. Say a short goodbye in the same reply.
+    they need. When they say bye, call this first, then say a short goodbye: saying it doesn't end the call.
     """
+    # Worded for small models: Qwen 7B said goodbye without calling the old "say a short goodbye in the same
+    # reply", or read "call hang_up" aloud, on most calls that had used a tool. This: 280 of 280 (1 Jan)
     call.end()
     return "The call ends after your next words: say a short goodbye, nothing else."
 
@@ -399,7 +401,16 @@ def transfer_to(number: str, *, when: str = "the caller asks to speak to a perso
         if not call.can_transfer:
             return ("This call can't be transferred: the line doesn't support it. Say that you can't put them "
                     "through right now, and offer to take a message.")
+        if call._earlier is not None and not call._told_nobody_answers:
+            # On the first real call (1 Jan), "Okay." to "Can I take a message?" rang the person again
+            call._told_nobody_answers = True
+            return ("Not done: nobody answered a moment ago. Ask the caller for their message. Only if they have just "
+                    "asked you to try again, call this again.")
         call.transfer(target, ring_s=ring_s, if_no_answer=if_no_answer)
-        return f"They are put through to {whom} after your next words: say you're connecting them, nothing else."
+        # Not an instruction: a 7B read 'say you're connecting them' out loud, "Say:" included (1 Jan)
+        return f"Done: the caller is put through to {whom} once you have told them so, in a few words."
 
-    return _build(transfer, name=name, description=f"Put the caller through to {whom}. Use it when {when.strip()}.")
+    # The last sentence: without it, Qwen 7B said "Sure, I'll transfer you" and didn't call this in 94 of 200
+    # tries; with it, in 3 (1 Jan)
+    return _build(transfer, name=name, description=f"Put the caller through to {whom}. Use it only when {when.strip()}. "
+                  "Whenever you tell a caller you will transfer them, call this first: saying it does nothing.")

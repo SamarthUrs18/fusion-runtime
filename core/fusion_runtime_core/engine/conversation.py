@@ -143,15 +143,24 @@ class Conversation:
             return self.system_prompt
         before = f"{self.system_prompt}\n\n" if self.system_prompt else ""
         if self.came_back:
-            return (f"{before}You tried to put the caller through to a person, but nobody answered, so they are back "
-                    f"with you on the same call. You have already told them: \"{self.greeting}\" "
-                    "Don't greet the caller again.")
+            return (f"{before}You put the caller through to a person, but nobody answered, so they are back with you. "
+                    "Nobody is free now: take a message, and don't transfer again unless they ask for it again.")
         return (f"{before}The call has started and you have already said: "
                 f"\"{self.greeting}\" Don't greet the caller again.")
 
-    def carry_on(self, earlier: "Conversation") -> None:
-        """Start with everything said in an earlier part of the same call."""
+    def carry_on(self, earlier: "Conversation", told: Optional[str] = None) -> None:
+        """Start with everything said in an earlier part of the same call, before a transfer nobody answered.
+
+        The transfer itself is left out, and what the caller is `told` as they come back (the greeting)
+        stands as the answer to asking for a person: a small model that sees its own transfer does it again.
+        """
         self._turns = [list(turn) for turn in earlier._turns]
+        if self._turns and told:
+            last = self._turns[-1]
+            asked = max((i for i, m in enumerate(last) if m.tool_calls), default=len(last))
+            if asked == len(last) and last[-1].role == "assistant":
+                asked -= 1  # no tool: only the words ("Connecting you now.")
+            self._turns[-1] = [*last[:asked], Message(role="assistant", content=told)]
         self._carried_user_text = earlier._carried_user_text
         self.came_back = True
 
